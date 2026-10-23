@@ -289,7 +289,10 @@ function getMaxDocNum() {
 
 // Auth middleware
 function authMiddleware(req, res, next) {
-  if (!AUTH_TOKEN) return next();
+  if (!AUTH_TOKEN) {
+    // Fail closed: an unconfigured token must never mean open access (2026-10-23 security audit, finding C5).
+    return res.status(503).json({ jsonrpc: '2.0', id: null, error: { code: -32002, message: 'Server misconfigured: MCP_AUTH_TOKEN unset; refusing all requests' } });
+  }
   const auth = req.headers.authorization || '';
   const token = auth.replace(/^Bearer\s+/i, '');
   if (token === AUTH_TOKEN) return next();
@@ -824,7 +827,7 @@ app.get('/health', async (req, res) => {
   return res.json(status);
 });
 
-app.get('/docs', async (req, res) => {
+app.get('/docs', authMiddleware, async (req, res) => {
   try {
     const prefix = req.query.prefix || undefined;
     const limit = req.query.limit === 'all' ? 'all' : (req.query.limit ? parseInt(req.query.limit, 10) : 50);
@@ -839,7 +842,7 @@ app.get('/docs', async (req, res) => {
   }
 });
 
-app.get('/brain/list', async (req, res) => {
+app.get('/brain/list', authMiddleware, async (req, res) => {
   try {
     const prefix = req.query.prefix || undefined;
     const limit = req.query.limit === 'all' ? 'all' : (req.query.limit ? parseInt(req.query.limit, 10) : 50);
