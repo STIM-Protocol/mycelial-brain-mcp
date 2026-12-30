@@ -518,3 +518,46 @@ test('v3.7.0 HTTP JSON-RPC /mcp exposes new tools and structured brain_read meta
     await new Promise(resolve => server.close(resolve));
   }
 });
+
+test('v3.7.0 update and rename resolve legacy brain/ object prefixes in place', async () => {
+  const legacy = (path, title, content) => ({
+    path,
+    title,
+    content,
+    tags: ['legacy'],
+    status: 'active',
+    visibility: 'private',
+    pinned: false,
+    starter_order: 0,
+    updated: '2026-04-18T09:13:54.000Z'
+  });
+  const mock = new MockGcsStorage({
+    'brain/doc-1.json': legacy('doc-1', 'Legacy One', 'Legacy body one'),
+    'brain/doc-3.json': legacy('doc-3', 'Legacy Three', 'Legacy body three')
+  });
+  brain.__setStorageForTests(mock);
+  brain.__setDocCacheForTests([]);
+
+  const upd = await brain.updateDoc({
+    path: 'doc-1',
+    status: 'archived',
+    superseded_by: 'canon/start-here',
+    revision_summary: 'Retire legacy seed'
+  }, 'hermes');
+  assert.equal(upd.success, true);
+  assert.equal(upd.status, 'archived');
+  assert.equal(mock.objects.has('doc-1.json'), false);
+  const storedOne = JSON.parse(mock.objects.get('brain/doc-1.json').data.toString());
+  assert.equal(storedOne.status, 'archived');
+  assert.equal(storedOne.superseded_by, 'canon/start-here');
+  assert.equal(storedOne.path, 'doc-1');
+
+  const ren = await brain.renameDoc('doc-3', 'canon/renamed');
+  assert.equal(ren.success, true);
+  assert.equal(mock.objects.has('doc-3.json'), false);
+  const storedThree = JSON.parse(mock.objects.get('brain/doc-3.json').data.toString());
+  assert.equal(storedThree.status, 'archived');
+  assert.equal(storedThree.moved_to, 'canon/renamed');
+  const renamed = JSON.parse(mock.objects.get('canon/renamed.json').data.toString());
+  assert.equal(renamed.status, 'active');
+});

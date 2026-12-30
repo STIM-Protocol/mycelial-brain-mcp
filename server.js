@@ -834,9 +834,12 @@ function arraysEqual(a, b) {
 }
 
 // Preflight & Conditional Document Write (R1, R2, R6)
-async function writeDoc(docPath, content, tags, overwrite = false, author = 'unknown', extraMeta = {}) {
+async function writeDoc(docPath, content, tags, overwrite = false, author = 'unknown', extraMeta = {}, options = {}) {
   const cleanPath = docPath.trim();
-  const file = getBucket().file(cleanPath.endsWith('.json') ? cleanPath : cleanPath + '.json');
+  const storagePath = options && typeof options.storage_path === 'string' && options.storage_path.trim()
+    ? options.storage_path.trim()
+    : (cleanPath.endsWith('.json') ? cleanPath : cleanPath + '.json');
+  const file = getBucket().file(storagePath);
   const now = new Date().toISOString();
   const contentStr = typeof content === 'string' ? content : '';
   const fmMeta = extractFrontmatterMeta(contentStr);
@@ -1137,14 +1140,17 @@ function revisionDirForPath(docPath) {
 
 async function readDirectDocObject(docPath) {
   const cleanPath = String(docPath || '').trim();
-  const fileName = cleanPath.endsWith('.json') ? cleanPath : cleanPath + '.json';
-  const file = getBucket().file(fileName);
-  const [exists] = await file.exists();
-  if (!exists) return null;
-  const [meta] = await file.getMetadata();
-  const [contents] = await file.download();
-  const doc = JSON.parse(contents.toString());
-  return { doc, generation: meta.generation, metadata: meta };
+  const candidates = buildObjectCandidates(cleanPath);
+  for (const fileName of candidates) {
+    const file = getBucket().file(fileName);
+    const [exists] = await file.exists();
+    if (!exists) continue;
+    const [meta] = await file.getMetadata();
+    const [contents] = await file.download();
+    const doc = JSON.parse(contents.toString());
+    return { doc, generation: meta.generation, metadata: meta, storage_path: fileName };
+  }
+  return null;
 }
 
 async function saveRevisionSnapshot(docPath, existingEntry, author = 'unknown', summary = 'Pre-write snapshot') {
@@ -1254,7 +1260,7 @@ async function updateDoc(args = {}, author = 'unknown') {
     hidden: typeof args.hidden === 'boolean' ? args.hidden : existingEntry.hidden
   };
 
-  const writeRes = await writeDoc(cleanPath, nextContent, nextTags, true, author, extraMeta);
+  const writeRes = await writeDoc(cleanPath, nextContent, nextTags, true, author, extraMeta, { storage_path: existing.storage_path });
   if (writeRes.isError) return writeRes;
   return {
     ...writeRes,
@@ -1406,7 +1412,7 @@ async function renameDoc(oldPath, newPath, author = 'unknown') {
     starter_order: 0,
     visibility: oldEntry.visibility,
     hidden: oldEntry.hidden
-  });
+  }, { storage_path: oldObj.storage_path });
   if (archiveRes.isError) return archiveRes;
 
   return {
