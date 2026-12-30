@@ -4,13 +4,50 @@ const crypto = require('crypto');
 
 const app = express();
 const storage = new Storage();
+let activeStorage = storage;
 const BUCKET = process.env.GCS_BUCKET_NAME || 'mycelial-brain-storage';
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || '';
 const PROTOCOL_VERSION = '2026-07-28';
-const SERVER_VERSION = '3.4.0';
+const SERVER_VERSION = '3.6.0';
 const COUNTER_FILE = '_sequence.counter';
 const COUNTER_INIT = 416;
 const INDEX_FILE = '_index.json';
+const SEQ_DRIFT_SCAN_CEILING = parseInt(process.env.SEQ_DRIFT_SCAN_CEILING || '900', 10);
+
+const ALLOWED_NAMESPACES = [
+  'hermes/',
+  'opsin/',
+  'archive/',
+  'canon/',
+  'bodhi/',
+  'm-agent/',
+  'kai/',
+  'sylvan/',
+  'arbor/',
+  'sequoia/',
+  'quercus/',
+  'antigravity/'
+];
+
+function normalizePrefix(prefix) {
+  if (!prefix || typeof prefix !== 'string') return '';
+  const trimmed = prefix.trim();
+  if (!trimmed) return '';
+  return trimmed.endsWith('/') ? trimmed : trimmed + '/';
+}
+
+const BODHI_ARCHIVE_PREFIX = normalizePrefix(process.env.BODHI_ARCHIVE_PREFIX || 'archive/bodhi/');
+const DEFAULT_READ_ALIASES = [
+  { legacyPrefix: 'bodhi/', targetPrefix: BODHI_ARCHIVE_PREFIX }
+];
+
+const VALID_STATUSES = new Set(['active', 'superseded', 'archived', 'deprecated']);
+const DEMOTED_STATUSES = new Set(['superseded', 'archived', 'deprecated']);
+const SUPERSESSION_DEMOTION_MULTIPLIER = 0.35;
+
+function getBucket() {
+  return activeStorage.bucket(BUCKET);
+}
 
 class DocNotFoundError extends Error {
   constructor(docPath) {
@@ -19,6 +56,104 @@ class DocNotFoundError extends Error {
     this.code = -32004;
     this.docPath = docPath;
   }
+}
+
+class SequenceAllocationError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SequenceAllocationError';
+    this.code = -32005;
+  }
+}
+
+function validateWritePath(docPath, allowedNs = ALLOWED_NAMESPACES) {
+  if (!docPath) return { valid: true };
+  if (docPath.startsWith('vault/')) {
+    return { valid: false, error: 'ERROR: reserved namespace. Use brain_vault_write for vault paths.' };
+  }
+  if (docPath.startsWith('doc-') && docPath.includes('/')) {
+    return { valid: false, error: 'ERROR: sequential docs must be flat doc-N, no subpaths.' };
+  }
+  const hasNs = allowedNs.some(ns => docPath.startsWith(ns));
+  if (!hasNs && docPath.includes('/')) {
+    return {
+      valid: false,
+      error: 'ERROR: unknown namespace prefix. Allowed: ' + allowedNs.join(', ') + ', or flat doc-N without slash.'
+    };
+  }
+  return { valid: true };
+}
+
+function getReadAliasPaths(docPath, aliasPairs = DEFAULT_READ_ALIASES) {
+  if (!docPath || typeof docPath !== 'string' || !Array.isArray(aliasPairs)) return [];
+  const clean = docPath.trim();
+  const aliases = [];
+  const seen = new Set([clean]);
+
+  for (const pair of aliasPairs) {
+    if (!pair) continue;
+    const legacyPrefix = normalizePrefix(pair.legacyPrefix);
+    const targetPrefix = normalizePrefix(pair.targetPrefix);
+    if (!legacyPrefix || !targetPrefix || legacyPrefix === targetPrefix) continue;
+
+    if (clean.startsWith(legacyPrefix)) {
+      const slug = clean.slice(legacyPrefix.length);
+      if (slug) {
+        const mapped = targetPrefix + slug;
+        if (!seen.has(mapped)) {
+          seen.add(mapped);
+          aliases.push(mapped);
+        }
+      }
+    } else if (clean.startsWith(targetPrefix)) {
+      const slug = clean.slice(targetPrefix.length);
+      if (slug) {
+        const mapped = legacyPrefix + slug;
+        if (!seen.has(mapped)) {
+          seen.add(mapped);
+          aliases.push(mapped);
+        }
+      }
+    }
+  }
+  return aliases;
+}
+
+function buildObjectCandidates(logicalPath) {
+  return [
+    logicalPath + '.json',
+    logicalPath,
+    logicalPath + '.md.json',
+    logicalPath.replace(/\.md$/, '') + '.json',
+    logicalPath.replace(/\.md$/, '') + '.md.json',
+    'brain/' + logicalPath + '.json',
+    'brain/' + logicalPath + '.md.json'
+  ];
+}
+
+function resolveReadCandidates(docPath, options = {}) {
+  const cleanPath = (docPath || '').trim();
+  const enableAliases = options.enableAliases !== false;
+  const aliasPairs = options.aliasPairs || DEFAULT_READ_ALIASES;
+  const candidates = [];
+  const seen = new Set();
+
+  const addCandidates = (logicalPath) => {
+    for (const c of buildObjectCandidates(logicalPath)) {
+      if (!seen.has(c)) {
+        seen.add(c);
+        candidates.push(c);
+      }
+    }
+  };
+
+  addCandidates(cleanPath);
+  if (enableAliases) {
+    for (const aliasPath of getReadAliasPaths(cleanPath, aliasPairs)) {
+      addCandidates(aliasPath);
+    }
+  }
+  return candidates;
 }
 
 // CORS middleware
@@ -55,15 +190,17 @@ async function saveIndexFile() {
       title: d.title,
       timestamp: d.timestamp,
       updated: d.updated,
-      reserved: d.reserved
+      reserved: d.reserved,
+      status: d.status,
+      superseded_by: d.superseded_by || null
     }));
     const payload = JSON.stringify({
-      version: '1.0',
+      version: '1.1',
       updated: new Date().toISOString(),
       count: docs.length,
       docs
     });
-    const file = storage.bucket(BUCKET).file(INDEX_FILE);
+    const file = getBucket().file(INDEX_FILE);
     await file.save(payload, { contentType: 'application/json' });
     console.log(`Saved persistent index to GCS (${docs.length} docs)`);
   } catch (e) {
@@ -84,23 +221,41 @@ const STOP_WORDS = new Set([
   'it', 'he', 'she', 'they'
 ]);
 
-function extractTitleAndTimestamp(content) {
+function normalizeStatus(rawStatus, supersededBy, rawPath) {
+  if (typeof rawStatus === 'string') {
+    const cleaned = rawStatus.trim().toLowerCase();
+    if (VALID_STATUSES.has(cleaned)) return cleaned;
+  }
+  if (typeof supersededBy === 'string' && supersededBy.trim()) {
+    return 'superseded';
+  }
+  if (typeof rawPath === 'string' && rawPath.toLowerCase().startsWith('archive/')) {
+    return 'archived';
+  }
+  return 'active';
+}
+
+function extractFrontmatterMeta(content) {
   let title = '';
   let timestamp = '';
-  if (!content) return { title, timestamp };
+  let status = '';
+  let superseded_by = null;
+  if (!content) return { title, timestamp, status, superseded_by };
 
-  if (content.startsWith('---')) {
-    const parts = content.split('---');
-    if (parts.length >= 3) {
-      const yaml = parts[1];
-      const lines = yaml.split('\n');
-      for (const line of lines) {
-        const idx = line.indexOf(':');
-        if (idx !== -1) {
-          const key = line.slice(0, idx).trim().toLowerCase();
-          const val = line.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '');
-          if (key === 'title') title = val;
-          if (key === 'timestamp' || key === 'date') timestamp = val;
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (fmMatch) {
+    const yaml = fmMatch[1];
+    const lines = yaml.split(/\r?\n/);
+    for (const line of lines) {
+      const idx = line.indexOf(':');
+      if (idx !== -1) {
+        const key = line.slice(0, idx).trim().toLowerCase();
+        const val = line.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '');
+        if (key === 'title') title = val;
+        if (key === 'timestamp' || key === 'date') timestamp = val;
+        if (key === 'status' && val) status = val.toLowerCase();
+        if ((key === 'superseded_by' || key === 'superseded-by') && val && val.toLowerCase() !== 'null') {
+          superseded_by = val;
         }
       }
     }
@@ -111,6 +266,11 @@ function extractTitleAndTimestamp(content) {
     if (m) title = m[1].trim();
   }
 
+  return { title, timestamp, status, superseded_by };
+}
+
+function extractTitleAndTimestamp(content) {
+  const { title, timestamp } = extractFrontmatterMeta(content);
   return { title, timestamp };
 }
 
@@ -118,12 +278,16 @@ function makeEntry(doc, fileName) {
   const rawPath = doc.path || (fileName ? fileName.replace(/\.json$/, '') : '');
   const content = doc.content || '';
   const tags = Array.isArray(doc.tags) ? doc.tags : [];
-  const meta = extractTitleAndTimestamp(content);
+  const meta = extractFrontmatterMeta(content);
   const reserved = Boolean(doc.reserved);
 
   const title = doc.title || meta.title || '';
   const timestamp = doc.timestamp || doc.updated || meta.timestamp || '';
   const updated = doc.updated || doc.timestamp || meta.timestamp || '';
+  const superseded_by = (typeof doc.superseded_by === 'string' && doc.superseded_by.trim())
+    ? doc.superseded_by.trim()
+    : (meta.superseded_by || null);
+  const status = normalizeStatus(doc.status || meta.status, superseded_by, rawPath);
 
   let timestampMs = 0;
   if (timestamp) {
@@ -140,6 +304,8 @@ function makeEntry(doc, fileName) {
     timestampMs: timestampMs,
     updated: updated,
     reserved: reserved,
+    status: status,
+    superseded_by: superseded_by,
     textLower: content.toLowerCase(),
     tagsLower: tags.join(' ').toLowerCase(),
     pathLower: rawPath.toLowerCase(),
@@ -169,7 +335,7 @@ async function rebuildCache() {
 
   // 1. Try loading from persistent _index.json in GCS first
   try {
-    const indexFile = storage.bucket(BUCKET).file(INDEX_FILE);
+    const indexFile = getBucket().file(INDEX_FILE);
     const [exists] = await indexFile.exists();
     if (exists) {
       const [contents] = await indexFile.download();
@@ -190,7 +356,7 @@ async function rebuildCache() {
   }
 
   // 2. Scan GCS bucket for files
-  const [files] = await storage.bucket(BUCKET).getFiles();
+  const [files] = await getBucket().getFiles();
   const jsonFiles = files.filter(f => f.name.endsWith('.json') && !f.name.startsWith('_'));
 
   let filesToFetch = jsonFiles;
@@ -263,9 +429,17 @@ async function getDocIndex() {
   return rebuildPromise;
 }
 
-function upsertCache(path, content, tags, updated, reserved = false) {
+function upsertCache(path, content, tags, updated, reserved = false, extraMeta = {}) {
   const now = updated || new Date().toISOString();
-  const entry = makeEntry({ path, content, tags: tags || [], updated: now, reserved });
+  const entry = makeEntry({
+    path,
+    content,
+    tags: tags || [],
+    updated: now,
+    reserved,
+    status: extraMeta.status,
+    superseded_by: extraMeta.superseded_by
+  });
   if (docCache) {
     docCache.set(path, entry);
   }
@@ -279,7 +453,7 @@ function getMaxDocNum() {
     const m = /^doc-(\d+)$/.exec(path);
     if (m) {
       const num = parseInt(m[1], 10);
-      if (!isNaN(num) && num < 900 && num > max) {
+      if (!isNaN(num) && num < SEQ_DRIFT_SCAN_CEILING && num > max) {
         max = num;
       }
     }
@@ -301,7 +475,7 @@ function authMiddleware(req, res, next) {
 
 // Write audit logging (R6)
 async function appendAuditLog(agent, path, generation, bytes, overwrite) {
-  const auditFile = storage.bucket(BUCKET).file('_audit.log');
+  const auditFile = getBucket().file('_audit.log');
   const now = new Date().toISOString();
   const line = `${now} | ${agent || 'unknown'} | ${path} | ${generation || '-'} | ${bytes} | ${overwrite ? 'true' : 'false'}\n`;
 
@@ -335,24 +509,57 @@ async function appendAuditLog(agent, path, generation, bytes, overwrite) {
   }
 }
 
-// Atomic sequential ID allocator with Allocate-Then-Reserve & Drift Self-Heal (R3 & R4)
-async function brain_allocate() {
-  const counterFile = storage.bucket(BUCKET).file(COUNTER_FILE);
-  const MAX_RETRIES = 10;
+// In-process serialization lock to eliminate intra-instance 412 contention
+let allocationQueue = Promise.resolve();
+
+function isRetryableConflict(err) {
+  if (!err) return false;
+  return err.code === 412 || err.code === 409 || err.code === 429 || Boolean(err._pinnedReadConflict);
+}
+
+// Atomic sequential ID allocator with generation-pinned reads, GCS ifGenerationMatch CAS,
+// Allocate-Then-Reserve, Drift Self-Heal, and fail-closed exhaustion (R3 & R4)
+async function brain_allocate_inner(options = {}) {
+  const bucket = getBucket();
+  const counterFile = bucket.file(COUNTER_FILE);
+  const maxRetries = Number.isInteger(options.maxRetries) && options.maxRetries > 0 ? options.maxRetries : 16;
+  const baseDelayMs = typeof options.baseDelayMs === 'number' && options.baseDelayMs >= 0 ? options.baseDelayMs : 40;
   await getDocIndex();
 
-  for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+  let lastConflictErr = null;
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
     try {
       let current = COUNTER_INIT;
-      let gen = undefined;
+      let expectedGen = 0;
+
+      // Read metadata BEFORE downloading so content and generation are atomically paired (no TOCTOU).
       try {
-        const [contents] = await counterFile.download();
         const [meta] = await counterFile.getMetadata();
-        const rawCurrent = parseInt(contents.toString().trim(), 10) || 0;
-        current = rawCurrent;
-        gen = meta ? meta.generation : undefined;
+        if (meta && meta.generation !== undefined && meta.generation !== null) {
+          expectedGen = meta.generation;
+        }
+        const pinnedFile = expectedGen !== 0
+          ? bucket.file(COUNTER_FILE, { generation: expectedGen })
+          : counterFile;
+        let contents;
+        try {
+          [contents] = await pinnedFile.download();
+        } catch (dlErr) {
+          if (dlErr.code === 404 && expectedGen !== 0) {
+            dlErr._pinnedReadConflict = true;
+          }
+          throw dlErr;
+        }
+        const rawCurrent = parseInt(contents.toString().trim(), 10);
+        current = (!isNaN(rawCurrent) && rawCurrent >= 0) ? rawCurrent : COUNTER_INIT;
       } catch (e) {
-        if (e.code !== 404) throw e;
+        if (e.code === 404 && !e._pinnedReadConflict) {
+          current = COUNTER_INIT;
+          expectedGen = 0;
+        } else {
+          throw e;
+        }
       }
 
       // Check for counter drift against existing documents
@@ -363,19 +570,17 @@ async function brain_allocate() {
       }
 
       const next = current + 1;
-      const counterOpts = { contentType: 'text/plain' };
-      if (gen) {
-        counterOpts.preconditionOpts = { ifGenerationMatch: gen };
-      } else {
-        counterOpts.preconditionOpts = { ifGenerationMatch: 0 };
-      }
+      const counterOpts = {
+        contentType: 'text/plain',
+        preconditionOpts: { ifGenerationMatch: expectedGen }
+      };
 
-      // 1. Atomically advance counter
+      // 1. Atomically advance counter using exact GCS generation precondition
       await counterFile.save(next.toString(), counterOpts);
 
-      // 2. Atomically create reservation marker at doc-${next}.json
+      // 2. Atomically create reservation marker at doc-${next}.json (must not already exist)
       const allocPath = `doc-${next}`;
-      const resFile = storage.bucket(BUCKET).file(allocPath + '.json');
+      const resFile = bucket.file(allocPath + '.json');
       const now = new Date().toISOString();
       const resPayload = JSON.stringify({
         path: allocPath,
@@ -394,7 +599,8 @@ async function brain_allocate() {
         upsertCache(allocPath, '', ['reserved'], now, true);
       } catch (resErr) {
         if (resErr.code === 412) {
-          // Object already exists in GCS, retry sequence allocation
+          // Object already exists in GCS; counter already advanced to next, retry for next + 1
+          lastConflictErr = resErr;
           console.warn(`Reservation collision for ${allocPath}, retrying sequence allocation`);
           continue;
         }
@@ -403,39 +609,65 @@ async function brain_allocate() {
 
       return allocPath;
     } catch (e) {
-      if (e.code === 412 && attempt < MAX_RETRIES - 1) {
-        await new Promise(r => setTimeout(r, 50 * Math.pow(2, attempt) + Math.random() * 50));
-        continue;
+      if (isRetryableConflict(e)) {
+        lastConflictErr = e;
+        if (attempt < maxRetries - 1) {
+          const delay = Math.min(1000, baseDelayMs * Math.pow(2, Math.min(attempt, 6))) + Math.random() * baseDelayMs;
+          if (delay > 0) await new Promise(r => setTimeout(r, delay));
+          continue;
+        }
+        break;
       }
-      console.warn('Counter allocation failed on attempt', attempt, e.message);
+      throw e;
     }
   }
 
-  // Fallback scan
-  console.warn('Falling back to max doc scan for sequence allocation');
-  const maxDocFallback = getMaxDocNum();
-  const nextFallback = maxDocFallback + 1;
-  const fallbackPath = `doc-${nextFallback}`;
-  const resFile = storage.bucket(BUCKET).file(fallbackPath + '.json');
-  const now = new Date().toISOString();
-  await resFile.save(JSON.stringify({ path: fallbackPath, content: '', tags: ['reserved'], reserved: true, reserved_at: now, updated: now }), {
-    contentType: 'application/json'
-  }).catch(() => {});
-  upsertCache(fallbackPath, '', ['reserved'], now, true);
-  return fallbackPath;
+  // Fail closed: never perform an unguarded write or double-allocate doc-N on contention exhaustion.
+  const detail = lastConflictErr ? lastConflictErr.message : 'retry limit reached';
+  throw new SequenceAllocationError(`Atomic sequence allocation exhausted after ${maxRetries} attempts (${detail})`);
+}
+
+async function brain_allocate(options = {}) {
+  const run = () => brain_allocate_inner(options);
+  const ticket = allocationQueue.then(run, run);
+  allocationQueue = ticket.catch(() => {});
+  return ticket;
 }
 
 // Preflight & Conditional Document Write (R1, R2, R6)
-async function writeDoc(docPath, content, tags, overwrite = false, author = 'unknown') {
+async function writeDoc(docPath, content, tags, overwrite = false, author = 'unknown', extraMeta = {}) {
   const cleanPath = docPath.trim();
-  const file = storage.bucket(BUCKET).file(cleanPath.endsWith('.json') ? cleanPath : cleanPath + '.json');
+  const file = getBucket().file(cleanPath.endsWith('.json') ? cleanPath : cleanPath + '.json');
   const now = new Date().toISOString();
   const tagsList = Array.isArray(tags) ? tags : [];
+  const fmMeta = extractFrontmatterMeta(content || '');
+
+  if (extraMeta && extraMeta.status !== undefined && extraMeta.status !== null && extraMeta.status !== '') {
+    const candidateStatus = String(extraMeta.status).trim().toLowerCase();
+    if (!VALID_STATUSES.has(candidateStatus)) {
+      return {
+        isError: true,
+        error: 'INVALID_STATUS',
+        path: cleanPath,
+        message: `Invalid status "${extraMeta.status}". Allowed: ${Array.from(VALID_STATUSES).join(', ')}`
+      };
+    }
+  }
+
+  const resolvedSupersededBy = (extraMeta && typeof extraMeta.superseded_by === 'string' && extraMeta.superseded_by.trim())
+    ? extraMeta.superseded_by.trim()
+    : (fmMeta.superseded_by || null);
+  const resolvedStatus = normalizeStatus(
+    (extraMeta && extraMeta.status) || fmMeta.status,
+    resolvedSupersededBy,
+    cleanPath
+  );
 
   let isReservation = false;
   let currentGen = null;
   let existingMeta = null;
   let existingContent = null;
+  let existingDoc = null;
 
   try {
     const [exists] = await file.exists();
@@ -452,6 +684,7 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
           const [contents] = await file.download();
           const parsed = JSON.parse(contents.toString());
           if (parsed) {
+            existingDoc = parsed;
             existingContent = parsed.content || '';
             if (parsed.reserved && (!parsed.content || parsed.content.trim() === '')) {
               isReservation = true;
@@ -463,9 +696,20 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
       const existingSize = existingMeta ? parseInt(existingMeta.size, 10) : (existingContent ? Buffer.byteLength(existingContent, 'utf8') : 0);
       const existingUpdated = existingMeta ? existingMeta.updated : now;
 
-      // Check for exact content match (idempotent write no-op)
-      if (!isReservation && existingContent !== null && existingContent === (content || '')) {
-        upsertCache(cleanPath, content || '', tagsList, existingUpdated, false);
+      // Check for exact content + supersession metadata match (idempotent write no-op)
+      const existingStatus = existingDoc ? normalizeStatus(existingDoc.status, existingDoc.superseded_by, cleanPath) : null;
+      const existingSupersededBy = existingDoc ? (existingDoc.superseded_by || null) : null;
+      if (
+        !isReservation &&
+        existingContent !== null &&
+        existingContent === (content || '') &&
+        existingStatus === resolvedStatus &&
+        existingSupersededBy === resolvedSupersededBy
+      ) {
+        upsertCache(cleanPath, content || '', tagsList, existingUpdated, false, {
+          status: resolvedStatus,
+          superseded_by: resolvedSupersededBy
+        });
         return {
           success: true,
           idempotent: true,
@@ -475,6 +719,8 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
           bytes: existingSize,
           last_modified: existingUpdated,
           generation: currentGen,
+          status: resolvedStatus,
+          superseded_by: resolvedSupersededBy,
           message: `already exists, ${existingSize} bytes, last_modified ${existingUpdated} (identical content, no-op)`
         };
       }
@@ -497,12 +743,18 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
     console.error(`Preflight check error for ${cleanPath}:`, e.message);
   }
 
-  const payload = JSON.stringify({
+  const docObject = {
     path: cleanPath,
     content: content || '',
     tags: tagsList,
+    status: resolvedStatus,
     updated: now
-  });
+  };
+  if (resolvedSupersededBy) {
+    docObject.superseded_by = resolvedSupersededBy;
+  }
+
+  const payload = JSON.stringify(docObject);
 
   const saveOpts = { contentType: 'application/json' };
   if (currentGen) {
@@ -511,8 +763,26 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
     saveOpts.preconditionOpts = { ifGenerationMatch: 0 };
   }
 
-  await file.save(payload, saveOpts);
-  upsertCache(cleanPath, content || '', tagsList, now, false);
+  try {
+    await file.save(payload, saveOpts);
+  } catch (saveErr) {
+    if (saveErr.code === 412) {
+      return {
+        isError: true,
+        error: 'DOC_CONFLICT',
+        path: cleanPath,
+        generation: currentGen,
+        message: `Concurrent write conflict on ${cleanPath} (GCS precondition 412)`,
+        hint: 're-read latest document and retry write'
+      };
+    }
+    throw saveErr;
+  }
+
+  upsertCache(cleanPath, content || '', tagsList, now, false, {
+    status: resolvedStatus,
+    superseded_by: resolvedSupersededBy
+  });
   scheduleSaveIndex();
 
   // Write audit trail
@@ -526,20 +796,22 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
     success: true,
     path: cleanPath,
     generation: currentGen,
+    status: resolvedStatus,
+    superseded_by: resolvedSupersededBy,
     overwritten: isOverwritten,
     previous_bytes: existingMeta ? parseInt(existingMeta.size, 10) : undefined,
     previous_last_modified: existingMeta ? existingMeta.updated : undefined
   };
 }
 
-async function readDoc(docPath) {
+async function readDoc(docPath, options = {}) {
   if (!docPath || typeof docPath !== 'string') {
     throw new DocNotFoundError(docPath || '');
   }
 
   if (docPath === '_sequence.counter' || docPath.endsWith('.counter')) {
     try {
-      const [contents] = await storage.bucket(BUCKET).file(COUNTER_FILE).download();
+      const [contents] = await getBucket().file(COUNTER_FILE).download();
       return { path: '_sequence.counter', content: contents.toString().trim() };
     } catch (e) {
       return { path: '_sequence.counter', content: String(COUNTER_INIT) };
@@ -547,19 +819,11 @@ async function readDoc(docPath) {
   }
 
   const cleanPath = docPath.trim();
-  const candidatePaths = [
-    cleanPath + '.json',
-    cleanPath,
-    cleanPath + '.md.json',
-    cleanPath.replace(/\.md$/, '') + '.json',
-    cleanPath.replace(/\.md$/, '') + '.md.json',
-    'brain/' + cleanPath + '.json',
-    'brain/' + cleanPath + '.md.json'
-  ];
+  const candidatePaths = resolveReadCandidates(cleanPath, options);
 
   for (const p of candidatePaths) {
     try {
-      const [contents] = await storage.bucket(BUCKET).file(p).download();
+      const [contents] = await getBucket().file(p).download();
       const parsed = JSON.parse(contents.toString());
       if (parsed) return parsed;
     } catch (e) {
@@ -569,37 +833,40 @@ async function readDoc(docPath) {
   throw new DocNotFoundError(cleanPath);
 }
 
-// Tokenized Case-Insensitive Search with Recency Weighting
+// Tokenized Case-Insensitive Search with Recency Weighting and Explicit Supersession Demotion
 async function searchDocs(query, limit) {
   const q = (query || '').trim();
   const docsMap = await getDocIndex();
   const docs = Array.from(docsMap.values()).filter(d => !d.reserved);
   const now = Date.now();
 
+  const formatWildcard = (list) => {
+    const scoredWildcard = list.map(d => {
+      const status = d.status || 'active';
+      const baseScore = DEMOTED_STATUSES.has(status) ? SUPERSESSION_DEMOTION_MULTIPLIER : 1.0;
+      return {
+        path: d.path,
+        tags: d.tags,
+        title: d.title,
+        preview: dContentPreview(docPreviewContent(d)),
+        score: baseScore,
+        status,
+        superseded_by: d.superseded_by || null,
+        updated: d.updated || d.timestamp,
+        _timestampMs: d.timestampMs || 0
+      };
+    });
+    scoredWildcard.sort((a, b) => (b.score - a.score) || (b._timestampMs - a._timestampMs) || b.path.localeCompare(a.path));
+    return scoredWildcard.slice(0, limit || 20).map(({ _timestampMs, ...rest }) => rest);
+  };
+
   if (!q || q === '*') {
-    const sorted = [...docs].sort((a, b) => (b.timestampMs - a.timestampMs) || b.path.localeCompare(a.path));
-    const effectiveLimit = limit || 20;
-    return sorted.slice(0, effectiveLimit).map(d => ({
-      path: d.path,
-      tags: d.tags,
-      title: d.title,
-      preview: dContentPreview(docPreviewContent(d)),
-      score: 1.0,
-      updated: d.updated || d.timestamp
-    }));
+    return formatWildcard(docs);
   }
 
   const terms = q.toLowerCase().split(/\s+/).filter(t => !STOP_WORDS.has(t) && t.length > 1);
   if (terms.length === 0) {
-    const sorted = [...docs].sort((a, b) => (b.timestampMs - a.timestampMs) || b.path.localeCompare(a.path));
-    return sorted.slice(0, limit || 20).map(d => ({
-      path: d.path,
-      tags: d.tags,
-      title: d.title,
-      preview: dContentPreview(docPreviewContent(d)),
-      score: 1.0,
-      updated: d.updated || d.timestamp
-    }));
+    return formatWildcard(docs);
   }
 
   const scored = [];
@@ -618,12 +885,20 @@ async function searchDocs(query, limit) {
           if (ageDays < 7) score += 0.5;
         }
       }
+      const status = doc.status || 'active';
+      if (DEMOTED_STATUSES.has(status)) {
+        score = score * SUPERSESSION_DEMOTION_MULTIPLIER;
+      }
       scored.push({
         path: doc.path,
         tags: doc.tags,
         title: doc.title,
         preview: dContentPreview(doc.content),
-        score: Math.round(score * 10) / 10
+        score: Math.round(score * 100) / 100,
+        status,
+        superseded_by: doc.superseded_by || null,
+        updated: doc.updated || doc.timestamp,
+        _timestampMs: doc.timestampMs || 0
       });
     }
   }
@@ -633,8 +908,9 @@ async function searchDocs(query, limit) {
     return m ? +m[1] : 0;
   };
 
-  scored.sort((a, b) => b.score - a.score || (b.timestampMs - a.timestampMs) || (seqNum(b.path) - seqNum(a.path)));
-  return limit ? scored.slice(0, limit) : scored;
+  scored.sort((a, b) => b.score - a.score || (b._timestampMs - a._timestampMs) || (seqNum(b.path) - seqNum(a.path)));
+  const finalResults = scored.map(({ _timestampMs, ...rest }) => rest);
+  return limit ? finalResults.slice(0, limit) : finalResults;
 }
 
 function docPreviewContent(d) {
@@ -722,7 +998,7 @@ async function brain_verify() {
   await getDocIndex();
   let counterVal = 0;
   try {
-    const [contents] = await storage.bucket(BUCKET).file(COUNTER_FILE).download();
+    const [contents] = await getBucket().file(COUNTER_FILE).download();
     counterVal = parseInt(contents.toString().trim(), 10) || 0;
   } catch (e) {
     counterVal = COUNTER_INIT;
@@ -741,7 +1017,7 @@ async function brain_verify() {
     const m = /^doc-(\d+)$/.exec(k);
     if (m) {
       const n = parseInt(m[1], 10);
-      if (!isNaN(n) && n < 900) {
+      if (!isNaN(n) && n < SEQ_DRIFT_SCAN_CEILING) {
         docNumbers.push(n);
       }
     }
@@ -775,7 +1051,7 @@ async function pingStatus(checkStorage = true) {
   if (checkStorage) {
     const t0 = Date.now();
     try {
-      const [exists] = await storage.bucket(BUCKET).file(COUNTER_FILE).exists();
+      const [exists] = await getBucket().file(COUNTER_FILE).exists();
       storageLatencyMs = Date.now() - t0;
       storageAccessible = exists;
     } catch (e) {
@@ -920,7 +1196,7 @@ app.post('/mcp', authMiddleware, async (req, res) => {
         },
         {
           name: 'brain_write',
-          description: 'Write a document to the brain with optional tags, namespace, and collision protection',
+          description: 'Write a document to the brain with optional tags, namespace, supersession metadata, and collision protection',
           inputSchema: {
             type: 'object',
             properties: {
@@ -929,6 +1205,8 @@ app.post('/mcp', authMiddleware, async (req, res) => {
               path: { type: 'string' },
               owner: { type: 'string' },
               namespace: { type: 'string' },
+              status: { type: 'string', enum: ['active', 'superseded', 'archived', 'deprecated'], description: 'Optional document lifecycle status' },
+              superseded_by: { type: 'string', description: 'Optional replacement document path when superseded' },
               overwrite: { type: 'boolean', description: 'Explicitly allow overwriting an existing document' }
             },
             required: ['content']
@@ -1016,24 +1294,21 @@ app.post('/mcp', authMiddleware, async (req, res) => {
       }
 
       if (name === 'brain_write') {
-        const allowedNs = ['hermes/', 'bodhi/', 'm-agent/', 'kai/', 'sylvan/', 'arbor/', 'sequoia/', 'quercus/', 'antigravity/'];
         if (args.path) {
-          if (args.path.startsWith('vault/')) {
-            return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'ERROR: reserved namespace. Use brain_vault_write for vault paths.' }], isError: true } });
-          }
-          if (args.path.startsWith('doc-') && args.path.includes('/')) {
-            return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'ERROR: sequential docs must be flat doc-N, no subpaths.' }], isError: true } });
-          }
-          const hasNs = allowedNs.some(ns => args.path.startsWith(ns));
-          if (!hasNs && args.path.includes('/')) {
-            return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'ERROR: unknown namespace prefix. Allowed: ' + allowedNs.join(', ') + ', or flat doc-N without slash.' }], isError: true } });
+          const pathCheck = validateWritePath(args.path, ALLOWED_NAMESPACES);
+          if (!pathCheck.valid) {
+            return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: pathCheck.error }], isError: true } });
           }
         }
 
         const author = req.headers['x-brain-author'] || req.headers['x-brain-owner'] || (args && args.author) || (args && args.owner) || 'unknown';
         const overwrite = Boolean(args && args.overwrite);
         const path = (args && args.path) ? args.path : await brain_allocate();
-        const writeRes = await writeDoc(path, args.content, (args && args.tags) || [], overwrite, author);
+        const extraMeta = {
+          status: args ? args.status : undefined,
+          superseded_by: args ? args.superseded_by : undefined
+        };
+        const writeRes = await writeDoc(path, args.content, (args && args.tags) || [], overwrite, author, extraMeta);
 
         if (writeRes.isError) {
           return res.json({
@@ -1130,8 +1405,11 @@ app.post('/mcp', authMiddleware, async (req, res) => {
     res.json({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
   } catch (e) {
     const isNotFound = e instanceof DocNotFoundError || e.code === -32004 || (e.message && e.message.startsWith('Document not found'));
-    const errorCode = isNotFound ? -32004 : -32603;
-    const errorData = isNotFound ? { path: e.docPath || (params && params.arguments && params.arguments.path), code: 'NOT_FOUND' } : undefined;
+    const isSeqConflict = e instanceof SequenceAllocationError || e.code === -32005;
+    const errorCode = isNotFound ? -32004 : (isSeqConflict ? -32005 : -32603);
+    const errorData = isNotFound
+      ? { path: e.docPath || (params && params.arguments && params.arguments.path), code: 'NOT_FOUND' }
+      : (isSeqConflict ? { code: 'SEQUENCE_ALLOCATION_CONFLICT', retryable: true } : undefined);
     res.json({
       jsonrpc: '2.0',
       id,
@@ -1144,8 +1422,71 @@ app.post('/mcp', authMiddleware, async (req, res) => {
   }
 });
 
-const PORT = process.env.PORT || 8080;
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Mycelial Brain v${SERVER_VERSION} ready (MCP ${PROTOCOL_VERSION})`);
-  getDocIndex().catch(e => console.error('Warmup failed:', e.message));
-});
+// Test injection helpers (used only by local unit tests; never touch live GCS)
+function __setStorageForTests(mockStorage) {
+  activeStorage = mockStorage || storage;
+}
+
+function __setDocCacheForTests(docsArray) {
+  if (saveIndexTimer) {
+    clearTimeout(saveIndexTimer);
+    saveIndexTimer = null;
+  }
+  pendingWrites.clear();
+  if (!docsArray) {
+    docCache = null;
+    cacheBuiltAt = 0;
+    return;
+  }
+  const next = new Map();
+  for (const doc of docsArray) {
+    const entry = makeEntry(doc);
+    next.set(entry.path, entry);
+  }
+  docCache = next;
+  cacheBuiltAt = Date.now();
+}
+
+function __clearTimersForTests() {
+  if (saveIndexTimer) {
+    clearTimeout(saveIndexTimer);
+    saveIndexTimer = null;
+  }
+}
+
+if (require.main === module) {
+  const PORT = process.env.PORT || 8080;
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Mycelial Brain v${SERVER_VERSION} ready (MCP ${PROTOCOL_VERSION})`);
+    getDocIndex().catch(e => console.error('Warmup failed:', e.message));
+  });
+}
+
+module.exports = {
+  app,
+  SERVER_VERSION,
+  ALLOWED_NAMESPACES,
+  BODHI_ARCHIVE_PREFIX,
+  DEFAULT_READ_ALIASES,
+  VALID_STATUSES,
+  DEMOTED_STATUSES,
+  SUPERSESSION_DEMOTION_MULTIPLIER,
+  DocNotFoundError,
+  SequenceAllocationError,
+  normalizePrefix,
+  validateWritePath,
+  getReadAliasPaths,
+  resolveReadCandidates,
+  normalizeStatus,
+  extractFrontmatterMeta,
+  makeEntry,
+  brain_allocate,
+  writeDoc,
+  readDoc,
+  searchDocs,
+  listDocs,
+  brain_verify,
+  __setStorageForTests,
+  __setDocCacheForTests,
+  __clearTimersForTests
+};
