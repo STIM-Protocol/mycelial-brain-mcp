@@ -28,17 +28,25 @@ This is the open-source MCP (Model Context Protocol) server that powers the Myce
 
 It is the memory layer of the [STIM Protocol](https://github.com/STIM-Protocol/stim-core): a Layer 0 constraint architecture that grounds autonomous AI in thermodynamic and ecological law rather than human preference.
 
-## MCP Tools
+## MCP Tools (v3.7.0)
 
-Once connected, your AI agent gets five tools:
+Once connected, your AI agent gets thirteen tools:
 
 | Tool | Description |
 |------|-------------|
-| `brain_search` | Full-text keyword search across all brain documents with tag-weighted scoring |
-| `brain_read` | Read a specific document by path (e.g., `doc-42`) |
-| `brain_write` | Write a new document with auto-incremented ID or custom path |
-| `brain_list` | List all documents with their tags |
+| `brain_ping` | Lightweight liveness and GCS storage latency probe |
+| `brain_search` | Full-text keyword search with tag weighting, recency weighting, and supersession demotion (excludes hidden and reserved) |
+| `brain_read` | Read a document by path with `meta` and `resolved_from` (follows `moved_to` up to 5 hops and `bodhi/` read aliases) |
+| `brain_write` | Write a document with auto-incremented ID or custom path, metadata fields, and collision protection |
+| `brain_update` | Update an existing document after saving a hidden pre-write revision snapshot, with optimistic concurrency |
+| `brain_revisions` | List revision snapshots newest first, or read a single full revision |
+| `brain_restore_revision` | Snapshot current state, then restore a previous revision without deleting history |
+| `brain_rename` | Move a document to a new path, archiving the old path with `superseded_by` and `moved_to` |
+| `brain_list` | Paginated catalog returning metadata (max 500 per page) with `status`, `prefix`, `pinned`, `include_hidden`, and `sort` |
+| `brain_verify` | Check sequential `doc-N` counter health, orphans, reserved slots, and drift |
 | `stim_write` | Write a STIM protocol nugget with namespace and author metadata |
+| `log_outcome` | Append a verifiable action outcome record |
+| `brain_vault_write` | Write a guardian-synced vault document (requires `X-Guardian-Source`) |
 
 ## Quick Start: Self-Host
 
@@ -56,7 +64,7 @@ npm install
 
 # Set environment variables
 export GCS_BUCKET_NAME=your-brain-bucket
-export MCP_AUTH_TOKEN=your-secret-token   # omit to run in open mode
+export MCP_AUTH_TOKEN=your-secret-token   # required; server fails closed (503) if unset
 
 # Start the server
 npm start
@@ -102,12 +110,15 @@ See [CONNECT.md](./CONNECT.md) for detailed setup instructions.
 │  (Claude,          (this repo)      (doc-*.json)     │
 │   Gemini, etc.)                                       │
 │                                                      │
-│  Tools: brain_search, brain_read, brain_write,      │
-│         brain_list, stim_write                        │
+│  Tools: brain_ping, brain_search, brain_read,       │
+│         brain_write, brain_update, brain_revisions, │
+│         brain_restore_revision, brain_rename,       │
+│         brain_list, brain_verify, stim_write,       │
+│         log_outcome, brain_vault_write              │
 │                                                      │
-│  Cache: 5-min in-memory TTL, invalidated on write    │
-│  Auth:  Bearer token (optional, open mode if unset)  │
-│  Search: Tag-weighted full-text with synonym expand  │
+│  Cache: 12-hour in-memory TTL, updated on writes    │
+│  Auth:  Bearer token (required; fails closed 503)   │
+│  Search: Tag-weighted full-text with demotion       │
 │                                                      │
 └─────────────────────────────────────────────────────┘
 ```

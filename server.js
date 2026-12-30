@@ -8,10 +8,12 @@ let activeStorage = storage;
 const BUCKET = process.env.GCS_BUCKET_NAME || 'mycelial-brain-storage';
 const AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || '';
 const PROTOCOL_VERSION = '2026-07-28';
-const SERVER_VERSION = '3.6.0';
+const SERVER_VERSION = '3.7.0';
 const COUNTER_FILE = '_sequence.counter';
 const COUNTER_INIT = 416;
 const INDEX_FILE = '_index.json';
+const REVISIONS_ROOT_PREFIX = '_revisions/';
+const MAX_MOVE_HOPS = 5;
 const SEQ_DRIFT_SCAN_CEILING = parseInt(process.env.SEQ_DRIFT_SCAN_CEILING || '900', 10);
 
 const ALLOWED_NAMESPACES = [
@@ -43,6 +45,7 @@ const DEFAULT_READ_ALIASES = [
 
 const VALID_STATUSES = new Set(['active', 'superseded', 'archived', 'deprecated']);
 const DEMOTED_STATUSES = new Set(['superseded', 'archived', 'deprecated']);
+const VALID_VISIBILITIES = new Set(['private', 'shareable', 'public']);
 const SUPERSESSION_DEMOTION_MULTIPLIER = 0.35;
 
 function getBucket() {
@@ -67,21 +70,51 @@ class SequenceAllocationError extends Error {
 }
 
 function validateWritePath(docPath, allowedNs = ALLOWED_NAMESPACES) {
-  if (!docPath) return { valid: true };
-  if (docPath.startsWith('vault/')) {
+  if (docPath === undefined || docPath === null || docPath === '') return { valid: true };
+  if (typeof docPath !== 'string') {
+    return { valid: false, error: 'ERROR: invalid path type.' };
+  }
+  const raw = docPath;
+  if (/[\0\r\n\\]/.test(raw)) {
+    return { valid: false, error: 'ERROR: path contains forbidden characters.' };
+  }
+  if (raw.startsWith('/') || raw.endsWith('/')) {
+    return { valid: false, error: 'ERROR: path must not start or end with a slash.' };
+  }
+  if (raw.includes('//') || raw.includes('..')) {
+    return { valid: false, error: 'ERROR: path must not contain empty segments or "..".' };
+  }
+  const segments = raw.split('/');
+  if (segments.some(seg => !seg || seg === '.' || seg === '..')) {
+    return { valid: false, error: 'ERROR: path contains empty or relative segment.' };
+  }
+  if (raw.startsWith('_')) {
+    return { valid: false, error: 'ERROR: internal underscore-prefixed paths are reserved.' };
+  }
+  if (raw.startsWith('vault/')) {
     return { valid: false, error: 'ERROR: reserved namespace. Use brain_vault_write for vault paths.' };
   }
-  if (docPath.startsWith('doc-') && docPath.includes('/')) {
+  if (raw.startsWith('doc-') && raw.includes('/')) {
     return { valid: false, error: 'ERROR: sequential docs must be flat doc-N, no subpaths.' };
   }
-  const hasNs = allowedNs.some(ns => docPath.startsWith(ns));
-  if (!hasNs && docPath.includes('/')) {
+  const hasNs = allowedNs.some(ns => raw.startsWith(ns));
+  if (!hasNs && raw.includes('/')) {
     return {
       valid: false,
       error: 'ERROR: unknown namespace prefix. Allowed: ' + allowedNs.join(', ') + ', or flat doc-N without slash.'
     };
   }
   return { valid: true };
+}
+
+function validateRequiredPath(docPath, fieldName = 'path') {
+  if (typeof docPath !== 'string' || !docPath.trim()) {
+    return { valid: false, error: `ERROR: ${fieldName} is required.` };
+  }
+  if (docPath !== docPath.trim()) {
+    return { valid: false, error: `ERROR: ${fieldName} must not have leading or trailing whitespace.` };
+  }
+  return validateWritePath(docPath, ALLOWED_NAMESPACES);
 }
 
 function getReadAliasPaths(docPath, aliasPairs = DEFAULT_READ_ALIASES) {
@@ -188,14 +221,22 @@ async function saveIndexFile() {
       content: d.content,
       tags: d.tags,
       title: d.title,
+      summary: d.summary || '',
       timestamp: d.timestamp,
       updated: d.updated,
       reserved: d.reserved,
       status: d.status,
-      superseded_by: d.superseded_by || null
+      superseded_by: d.superseded_by || null,
+      pinned: Boolean(d.pinned),
+      visibility: d.visibility || 'private',
+      starter_order: Number.isInteger(d.starter_order) ? d.starter_order : 0,
+      moved_to: d.moved_to || null,
+      hidden: Boolean(d.hidden),
+      bytes: typeof d.bytes === 'number' ? d.bytes : Buffer.byteLength(d.content || '', 'utf8'),
+      content_sha256: d.content_sha256 || null
     }));
     const payload = JSON.stringify({
-      version: '1.1',
+      version: '1.2',
       updated: new Date().toISOString(),
       count: docs.length,
       docs
@@ -235,29 +276,135 @@ function normalizeStatus(rawStatus, supersededBy, rawPath) {
   return 'active';
 }
 
+function normalizeVisibility(rawVisibility) {
+  if (typeof rawVisibility !== 'string') return 'private';
+  const cleaned = rawVisibility.trim().toLowerCase();
+  return VALID_VISIBILITIES.has(cleaned) ? cleaned : 'private';
+}
+
+function normalizeStarterOrder(rawVal) {
+  if (typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal >= 0) {
+    return Math.floor(rawVal);
+  }
+  if (typeof rawVal === 'string' && /^\d+$/.test(rawVal.trim())) {
+    return parseInt(rawVal.trim(), 10);
+  }
+  return 0;
+}
+
+function normalizeTags(rawTags) {
+  if (!Array.isArray(rawTags)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const t of rawTags) {
+    if (typeof t !== 'string' && typeof t !== 'number') continue;
+    const cleaned = String(t).trim();
+    if (!cleaned) continue;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+function computeContentSha256(content) {
+  if (typeof content !== 'string' || !content.trim()) return null;
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
 function extractFrontmatterMeta(content) {
   let title = '';
+  let summary = '';
   let timestamp = '';
   let status = '';
-  let superseded_by = null;
-  if (!content) return { title, timestamp, status, superseded_by };
+  let superseded_by = undefined;
+  let pinned = undefined;
+  let starter_order = undefined;
+  let visibility = undefined;
+  let moved_to = undefined;
+  let hidden = undefined;
+  let tags = undefined;
+  if (!content) {
+    return {
+      title, summary, timestamp, status, superseded_by,
+      pinned, starter_order, visibility, moved_to, hidden, tags
+    };
+  }
 
   const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (fmMatch) {
     const yaml = fmMatch[1];
     const lines = yaml.split(/\r?\n/);
+    let inTagsList = false;
+    const parsedTags = [];
+
     for (const line of lines) {
+      if (inTagsList) {
+        const listMatch = line.match(/^\s*-\s*(.+?)\s*$/);
+        if (listMatch) {
+          const item = listMatch[1].replace(/^['"]|['"]$/g, '').trim();
+          if (item) parsedTags.push(item);
+          continue;
+        }
+        if (line.trim() !== '') {
+          inTagsList = false;
+        } else {
+          continue;
+        }
+      }
+
       const idx = line.indexOf(':');
       if (idx !== -1) {
         const key = line.slice(0, idx).trim().toLowerCase();
-        const val = line.slice(idx + 1).trim().replace(/^['"]|['"]$/g, '');
+        const rawVal = line.slice(idx + 1).trim();
+        const val = rawVal.replace(/^['"]|['"]$/g, '');
         if (key === 'title') title = val;
-        if (key === 'timestamp' || key === 'date') timestamp = val;
+        if (key === 'summary') summary = val;
+        if (key === 'timestamp' || key === 'date' || key === 'updated') {
+          if (!timestamp || key === 'updated') timestamp = val;
+        }
         if (key === 'status' && val) status = val.toLowerCase();
-        if ((key === 'superseded_by' || key === 'superseded-by') && val && val.toLowerCase() !== 'null') {
-          superseded_by = val;
+        if (key === 'superseded_by' || key === 'superseded-by') {
+          superseded_by = (val && val.toLowerCase() !== 'null') ? val : null;
+        }
+        if (key === 'pinned') {
+          if (val.toLowerCase() === 'true') pinned = true;
+          else if (val.toLowerCase() === 'false') pinned = false;
+        }
+        if (key === 'starter_order' || key === 'starter-order') {
+          if (/^\d+$/.test(val)) starter_order = parseInt(val, 10);
+        }
+        if (key === 'visibility') {
+          const vis = val.toLowerCase();
+          if (VALID_VISIBILITIES.has(vis)) visibility = vis;
+        }
+        if (key === 'moved_to' || key === 'moved-to') {
+          moved_to = (val && val.toLowerCase() !== 'null') ? val : null;
+        }
+        if (key === 'hidden') {
+          if (val.toLowerCase() === 'true') hidden = true;
+          else if (val.toLowerCase() === 'false') hidden = false;
+        }
+        if (key === 'tags') {
+          if (!rawVal) {
+            inTagsList = true;
+          } else if (rawVal.startsWith('[') && rawVal.endsWith(']')) {
+            const inner = rawVal.slice(1, -1).trim();
+            if (inner) {
+              tags = inner.split(',').map(s => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+            } else {
+              tags = [];
+            }
+          } else {
+            const split = val.split(',').map(s => s.trim()).filter(Boolean);
+            if (split.length > 0) tags = split;
+          }
         }
       }
+    }
+    if (parsedTags.length > 0 && tags === undefined) {
+      tags = parsedTags;
     }
   }
 
@@ -266,7 +413,19 @@ function extractFrontmatterMeta(content) {
     if (m) title = m[1].trim();
   }
 
-  return { title, timestamp, status, superseded_by };
+  return {
+    title,
+    summary,
+    timestamp,
+    status,
+    superseded_by: superseded_by === undefined ? null : superseded_by,
+    pinned,
+    starter_order,
+    visibility,
+    moved_to,
+    hidden,
+    tags
+  };
 }
 
 function extractTitleAndTimestamp(content) {
@@ -276,18 +435,36 @@ function extractTitleAndTimestamp(content) {
 
 function makeEntry(doc, fileName) {
   const rawPath = doc.path || (fileName ? fileName.replace(/\.json$/, '') : '');
-  const content = doc.content || '';
-  const tags = Array.isArray(doc.tags) ? doc.tags : [];
+  const content = typeof doc.content === 'string' ? doc.content : '';
   const meta = extractFrontmatterMeta(content);
+  const tags = Array.isArray(doc.tags) ? normalizeTags(doc.tags) : normalizeTags(meta.tags || []);
   const reserved = Boolean(doc.reserved);
 
-  const title = doc.title || meta.title || '';
+  const title = (typeof doc.title === 'string' && doc.title.length > 0) ? doc.title : (meta.title || '');
+  const summary = (typeof doc.summary === 'string' && doc.summary.length > 0) ? doc.summary : (meta.summary || '');
   const timestamp = doc.timestamp || doc.updated || meta.timestamp || '';
   const updated = doc.updated || doc.timestamp || meta.timestamp || '';
-  const superseded_by = (typeof doc.superseded_by === 'string' && doc.superseded_by.trim())
-    ? doc.superseded_by.trim()
+  const superseded_by = (doc.superseded_by !== undefined)
+    ? ((typeof doc.superseded_by === 'string' && doc.superseded_by.trim()) ? doc.superseded_by.trim() : null)
     : (meta.superseded_by || null);
-  const status = normalizeStatus(doc.status || meta.status, superseded_by, rawPath);
+  const status = normalizeStatus(doc.status !== undefined ? doc.status : meta.status, superseded_by, rawPath);
+  const pinned = (typeof doc.pinned === 'boolean')
+    ? doc.pinned
+    : (typeof meta.pinned === 'boolean' ? meta.pinned : false);
+  const visibility = (doc.visibility !== undefined && VALID_VISIBILITIES.has(String(doc.visibility).trim().toLowerCase()))
+    ? String(doc.visibility).trim().toLowerCase()
+    : (meta.visibility || 'private');
+  const starter_order = (doc.starter_order !== undefined)
+    ? normalizeStarterOrder(doc.starter_order)
+    : (meta.starter_order !== undefined ? meta.starter_order : 0);
+  const moved_to = (doc.moved_to !== undefined)
+    ? ((typeof doc.moved_to === 'string' && doc.moved_to.trim()) ? doc.moved_to.trim() : null)
+    : (meta.moved_to !== undefined ? meta.moved_to : null);
+  const hidden = (typeof doc.hidden === 'boolean')
+    ? doc.hidden
+    : (typeof meta.hidden === 'boolean' ? meta.hidden : rawPath.startsWith(REVISIONS_ROOT_PREFIX));
+  const bytes = Buffer.byteLength(content, 'utf8');
+  const content_sha256 = computeContentSha256(content);
 
   let timestampMs = 0;
   if (timestamp) {
@@ -300,12 +477,20 @@ function makeEntry(doc, fileName) {
     content: content,
     tags: tags,
     title: title,
+    summary: summary,
     timestamp: timestamp,
     timestampMs: timestampMs,
     updated: updated,
     reserved: reserved,
     status: status,
     superseded_by: superseded_by,
+    pinned: pinned,
+    visibility: visibility,
+    starter_order: starter_order,
+    moved_to: moved_to,
+    hidden: hidden,
+    bytes: bytes,
+    content_sha256: content_sha256,
     textLower: content.toLowerCase(),
     tagsLower: tags.join(' ').toLowerCase(),
     pathLower: rawPath.toLowerCase(),
@@ -431,15 +616,20 @@ async function getDocIndex() {
 
 function upsertCache(path, content, tags, updated, reserved = false, extraMeta = {}) {
   const now = updated || new Date().toISOString();
-  const entry = makeEntry({
+  const docObj = {
     path,
     content,
     tags: tags || [],
     updated: now,
-    reserved,
-    status: extraMeta.status,
-    superseded_by: extraMeta.superseded_by
-  });
+    reserved
+  };
+  const copyKeys = ['title', 'summary', 'status', 'superseded_by', 'pinned', 'visibility', 'starter_order', 'moved_to', 'hidden'];
+  for (const k of copyKeys) {
+    if (extraMeta && extraMeta[k] !== undefined) {
+      docObj[k] = extraMeta[k];
+    }
+  }
+  const entry = makeEntry(docObj);
   if (docCache) {
     docCache.set(path, entry);
   }
@@ -634,13 +824,22 @@ async function brain_allocate(options = {}) {
   return ticket;
 }
 
+function arraysEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 // Preflight & Conditional Document Write (R1, R2, R6)
 async function writeDoc(docPath, content, tags, overwrite = false, author = 'unknown', extraMeta = {}) {
   const cleanPath = docPath.trim();
   const file = getBucket().file(cleanPath.endsWith('.json') ? cleanPath : cleanPath + '.json');
   const now = new Date().toISOString();
-  const tagsList = Array.isArray(tags) ? tags : [];
-  const fmMeta = extractFrontmatterMeta(content || '');
+  const contentStr = typeof content === 'string' ? content : '';
+  const fmMeta = extractFrontmatterMeta(contentStr);
 
   if (extraMeta && extraMeta.status !== undefined && extraMeta.status !== null && extraMeta.status !== '') {
     const candidateStatus = String(extraMeta.status).trim().toLowerCase();
@@ -648,20 +847,25 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
       return {
         isError: true,
         error: 'INVALID_STATUS',
+        statusCode: 400,
         path: cleanPath,
         message: `Invalid status "${extraMeta.status}". Allowed: ${Array.from(VALID_STATUSES).join(', ')}`
       };
     }
   }
 
-  const resolvedSupersededBy = (extraMeta && typeof extraMeta.superseded_by === 'string' && extraMeta.superseded_by.trim())
-    ? extraMeta.superseded_by.trim()
-    : (fmMeta.superseded_by || null);
-  const resolvedStatus = normalizeStatus(
-    (extraMeta && extraMeta.status) || fmMeta.status,
-    resolvedSupersededBy,
-    cleanPath
-  );
+  if (extraMeta && extraMeta.visibility !== undefined && extraMeta.visibility !== null && extraMeta.visibility !== '') {
+    const candidateVis = String(extraMeta.visibility).trim().toLowerCase();
+    if (!VALID_VISIBILITIES.has(candidateVis)) {
+      return {
+        isError: true,
+        error: 'INVALID_VISIBILITY',
+        statusCode: 400,
+        path: cleanPath,
+        message: `Invalid visibility "${extraMeta.visibility}". Allowed: ${Array.from(VALID_VISIBILITIES).join(', ')}`
+      };
+    }
+  }
 
   let isReservation = false;
   let currentGen = null;
@@ -685,73 +889,174 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
           const parsed = JSON.parse(contents.toString());
           if (parsed) {
             existingDoc = parsed;
-            existingContent = parsed.content || '';
+            existingContent = typeof parsed.content === 'string' ? parsed.content : '';
             if (parsed.reserved && (!parsed.content || parsed.content.trim() === '')) {
               isReservation = true;
             }
           }
         } catch (e) {}
       }
-
-      const existingSize = existingMeta ? parseInt(existingMeta.size, 10) : (existingContent ? Buffer.byteLength(existingContent, 'utf8') : 0);
-      const existingUpdated = existingMeta ? existingMeta.updated : now;
-
-      // Check for exact content + supersession metadata match (idempotent write no-op)
-      const existingStatus = existingDoc ? normalizeStatus(existingDoc.status, existingDoc.superseded_by, cleanPath) : null;
-      const existingSupersededBy = existingDoc ? (existingDoc.superseded_by || null) : null;
-      if (
-        !isReservation &&
-        existingContent !== null &&
-        existingContent === (content || '') &&
-        existingStatus === resolvedStatus &&
-        existingSupersededBy === resolvedSupersededBy
-      ) {
-        upsertCache(cleanPath, content || '', tagsList, existingUpdated, false, {
-          status: resolvedStatus,
-          superseded_by: resolvedSupersededBy
-        });
-        return {
-          success: true,
-          idempotent: true,
-          already_exists: true,
-          identical: true,
-          path: cleanPath,
-          bytes: existingSize,
-          last_modified: existingUpdated,
-          generation: currentGen,
-          status: resolvedStatus,
-          superseded_by: resolvedSupersededBy,
-          message: `already exists, ${existingSize} bytes, last_modified ${existingUpdated} (identical content, no-op)`
-        };
-      }
-
-      // Preflight existence check: if exists and NOT a reservation and NOT overwrite -> Reject!
-      if (!isReservation && !overwrite) {
-        return {
-          isError: true,
-          error: 'DOC_EXISTS',
-          path: cleanPath,
-          bytes: existingSize,
-          last_modified: existingUpdated,
-          generation: currentGen,
-          message: `already exists, ${existingSize} bytes, last_modified ${existingUpdated}`,
-          hint: 'pass overwrite:true, or call brain_allocate() for a fresh slot'
-        };
-      }
     }
   } catch (e) {
     console.error(`Preflight check error for ${cleanPath}:`, e.message);
   }
 
+  const prev = (!isReservation && existingDoc) ? makeEntry(existingDoc) : null;
+
+  // Resolve metadata: explicit extraMeta > new frontmatter > preserved existing doc > defaults
+  const tagsList = Array.isArray(tags)
+    ? normalizeTags(tags)
+    : (tags === undefined && prev ? prev.tags : normalizeTags(fmMeta.tags || []));
+
+  const resolvedTitle = (extraMeta && extraMeta.title !== undefined)
+    ? String(extraMeta.title || '').trim()
+    : (fmMeta.title || (prev ? prev.title : ''));
+
+  const resolvedSummary = (extraMeta && extraMeta.summary !== undefined)
+    ? String(extraMeta.summary || '').trim()
+    : (fmMeta.summary || (prev ? prev.summary : ''));
+
+  let resolvedSupersededBy;
+  if (extraMeta && extraMeta.superseded_by !== undefined) {
+    resolvedSupersededBy = (typeof extraMeta.superseded_by === 'string' && extraMeta.superseded_by.trim())
+      ? extraMeta.superseded_by.trim()
+      : null;
+  } else if (extraMeta && extraMeta.status && String(extraMeta.status).trim().toLowerCase() === 'active') {
+    resolvedSupersededBy = null;
+  } else if (fmMeta.superseded_by) {
+    resolvedSupersededBy = fmMeta.superseded_by;
+  } else if (prev) {
+    resolvedSupersededBy = prev.superseded_by || null;
+  } else {
+    resolvedSupersededBy = null;
+  }
+
+  const resolvedStatus = normalizeStatus(
+    (extraMeta && extraMeta.status !== undefined && extraMeta.status !== null && extraMeta.status !== '')
+      ? extraMeta.status
+      : (fmMeta.status || (prev ? prev.status : undefined)),
+    resolvedSupersededBy,
+    cleanPath
+  );
+
+  const resolvedPinned = (extraMeta && typeof extraMeta.pinned === 'boolean')
+    ? extraMeta.pinned
+    : (typeof fmMeta.pinned === 'boolean' ? fmMeta.pinned : (prev ? Boolean(prev.pinned) : false));
+
+  const resolvedVisibility = (extraMeta && extraMeta.visibility !== undefined && extraMeta.visibility !== null && extraMeta.visibility !== '')
+    ? String(extraMeta.visibility).trim().toLowerCase()
+    : (fmMeta.visibility || (prev ? prev.visibility : 'private'));
+
+  const resolvedStarterOrder = (extraMeta && extraMeta.starter_order !== undefined)
+    ? normalizeStarterOrder(extraMeta.starter_order)
+    : (fmMeta.starter_order !== undefined ? fmMeta.starter_order : (prev ? prev.starter_order : 0));
+
+  let resolvedMovedTo;
+  if (extraMeta && extraMeta.moved_to !== undefined) {
+    resolvedMovedTo = (typeof extraMeta.moved_to === 'string' && extraMeta.moved_to.trim())
+      ? extraMeta.moved_to.trim()
+      : null;
+  } else if (fmMeta.moved_to !== undefined) {
+    resolvedMovedTo = fmMeta.moved_to;
+  } else if (prev) {
+    resolvedMovedTo = prev.moved_to || null;
+  } else {
+    resolvedMovedTo = null;
+  }
+
+  const resolvedHidden = (extraMeta && typeof extraMeta.hidden === 'boolean')
+    ? extraMeta.hidden
+    : (typeof fmMeta.hidden === 'boolean' ? fmMeta.hidden : (prev ? Boolean(prev.hidden) : false));
+
+  if (existingMeta) {
+    const existingSize = existingMeta.size ? parseInt(existingMeta.size, 10) : (existingContent ? Buffer.byteLength(existingContent, 'utf8') : 0);
+    const existingUpdated = existingMeta.updated || (prev ? prev.updated : now);
+
+    // Idempotent no-op ONLY when content AND all metadata fields match exactly
+    if (
+      prev &&
+      existingContent === contentStr &&
+      prev.title === resolvedTitle &&
+      prev.summary === resolvedSummary &&
+      arraysEqual(prev.tags, tagsList) &&
+      prev.status === resolvedStatus &&
+      (prev.superseded_by || null) === resolvedSupersededBy &&
+      Boolean(prev.pinned) === resolvedPinned &&
+      prev.visibility === resolvedVisibility &&
+      prev.starter_order === resolvedStarterOrder &&
+      (prev.moved_to || null) === resolvedMovedTo &&
+      Boolean(prev.hidden) === resolvedHidden
+    ) {
+      upsertCache(cleanPath, contentStr, tagsList, existingUpdated, false, {
+        title: resolvedTitle,
+        summary: resolvedSummary,
+        status: resolvedStatus,
+        superseded_by: resolvedSupersededBy,
+        pinned: resolvedPinned,
+        visibility: resolvedVisibility,
+        starter_order: resolvedStarterOrder,
+        moved_to: resolvedMovedTo,
+        hidden: resolvedHidden
+      });
+      return {
+        success: true,
+        idempotent: true,
+        already_exists: true,
+        identical: true,
+        path: cleanPath,
+        bytes: Buffer.byteLength(contentStr, 'utf8'),
+        content_sha256: computeContentSha256(contentStr),
+        last_modified: existingUpdated,
+        updated: existingUpdated,
+        generation: currentGen,
+        title: resolvedTitle,
+        summary: resolvedSummary,
+        tags: tagsList,
+        status: resolvedStatus,
+        superseded_by: resolvedSupersededBy,
+        pinned: resolvedPinned,
+        visibility: resolvedVisibility,
+        starter_order: resolvedStarterOrder,
+        moved_to: resolvedMovedTo,
+        hidden: resolvedHidden,
+        message: `already exists, ${existingSize} bytes, last_modified ${existingUpdated} (identical content, no-op)`
+      };
+    }
+
+    // Preflight existence check: if exists and NOT a reservation and NOT overwrite -> Reject
+    if (!isReservation && !overwrite) {
+      return {
+        isError: true,
+        error: 'DOC_EXISTS',
+        statusCode: 409,
+        path: cleanPath,
+        bytes: existingSize,
+        last_modified: existingUpdated,
+        generation: currentGen,
+        message: `already exists, ${existingSize} bytes, last_modified ${existingUpdated}`,
+        hint: 'pass overwrite:true, or call brain_allocate() for a fresh slot'
+      };
+    }
+  }
+
   const docObject = {
     path: cleanPath,
-    content: content || '',
+    content: contentStr,
     tags: tagsList,
+    title: resolvedTitle,
+    summary: resolvedSummary,
     status: resolvedStatus,
-    updated: now
+    updated: now,
+    pinned: resolvedPinned,
+    visibility: resolvedVisibility,
+    starter_order: resolvedStarterOrder,
+    hidden: resolvedHidden
   };
   if (resolvedSupersededBy) {
     docObject.superseded_by = resolvedSupersededBy;
+  }
+  if (resolvedMovedTo) {
+    docObject.moved_to = resolvedMovedTo;
   }
 
   const payload = JSON.stringify(docObject);
@@ -770,6 +1075,7 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
       return {
         isError: true,
         error: 'DOC_CONFLICT',
+        statusCode: 409,
         path: cleanPath,
         generation: currentGen,
         message: `Concurrent write conflict on ${cleanPath} (GCS precondition 412)`,
@@ -779,14 +1085,21 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
     throw saveErr;
   }
 
-  upsertCache(cleanPath, content || '', tagsList, now, false, {
+  upsertCache(cleanPath, contentStr, tagsList, now, false, {
+    title: resolvedTitle,
+    summary: resolvedSummary,
     status: resolvedStatus,
-    superseded_by: resolvedSupersededBy
+    superseded_by: resolvedSupersededBy,
+    pinned: resolvedPinned,
+    visibility: resolvedVisibility,
+    starter_order: resolvedStarterOrder,
+    moved_to: resolvedMovedTo,
+    hidden: resolvedHidden
   });
   scheduleSaveIndex();
 
   // Write audit trail
-  const byteCount = Buffer.byteLength(content || '', 'utf8');
+  const byteCount = Buffer.byteLength(contentStr, 'utf8');
   appendAuditLog(author, cleanPath, currentGen || '0', byteCount, overwrite).catch(e => {
     console.error('Audit log append failed:', e.message);
   });
@@ -796,12 +1109,330 @@ async function writeDoc(docPath, content, tags, overwrite = false, author = 'unk
     success: true,
     path: cleanPath,
     generation: currentGen,
+    title: resolvedTitle,
+    summary: resolvedSummary,
+    tags: tagsList,
     status: resolvedStatus,
     superseded_by: resolvedSupersededBy,
+    pinned: resolvedPinned,
+    visibility: resolvedVisibility,
+    starter_order: resolvedStarterOrder,
+    moved_to: resolvedMovedTo,
+    hidden: resolvedHidden,
+    updated: now,
+    bytes: byteCount,
+    content_sha256: computeContentSha256(contentStr),
     overwritten: isOverwritten,
     previous_bytes: existingMeta ? parseInt(existingMeta.size, 10) : undefined,
     previous_last_modified: existingMeta ? existingMeta.updated : undefined
   };
+}
+
+function revisionDirForPath(docPath) {
+  const clean = String(docPath || '').trim();
+  const hash = crypto.createHash('sha256').update(clean, 'utf8').digest('hex').slice(0, 12);
+  const slug = clean.replace(/\//g, '__').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 64) || 'doc';
+  return `${REVISIONS_ROOT_PREFIX}${slug}--${hash}/`;
+}
+
+async function readDirectDocObject(docPath) {
+  const cleanPath = String(docPath || '').trim();
+  const fileName = cleanPath.endsWith('.json') ? cleanPath : cleanPath + '.json';
+  const file = getBucket().file(fileName);
+  const [exists] = await file.exists();
+  if (!exists) return null;
+  const [meta] = await file.getMetadata();
+  const [contents] = await file.download();
+  const doc = JSON.parse(contents.toString());
+  return { doc, generation: meta.generation, metadata: meta };
+}
+
+async function saveRevisionSnapshot(docPath, existingEntry, author = 'unknown', summary = 'Pre-write snapshot') {
+  const nowIso = new Date().toISOString();
+  const revision_id = `${nowIso.replace(/[-:.]/g, '')}-${crypto.randomBytes(2).toString('hex')}`;
+  const contentStr = typeof existingEntry.content === 'string' ? existingEntry.content : '';
+  const bytes = Buffer.byteLength(contentStr, 'utf8');
+  const revRecord = {
+    revision_id,
+    path: docPath,
+    hidden: true,
+    timestamp: nowIso,
+    author: author || 'unknown',
+    summary: String(summary || 'Pre-write snapshot'),
+    bytes,
+    content: contentStr,
+    metadata: {
+      title: existingEntry.title || '',
+      summary: existingEntry.summary || '',
+      tags: Array.isArray(existingEntry.tags) ? existingEntry.tags : [],
+      status: existingEntry.status || 'active',
+      superseded_by: existingEntry.superseded_by || null,
+      pinned: Boolean(existingEntry.pinned),
+      visibility: existingEntry.visibility || 'private',
+      starter_order: Number.isInteger(existingEntry.starter_order) ? existingEntry.starter_order : 0,
+      moved_to: existingEntry.moved_to || null,
+      updated: existingEntry.updated || ''
+    }
+  };
+  const revPath = `${revisionDirForPath(docPath)}${revision_id}.json`;
+  const revFile = getBucket().file(revPath);
+  await revFile.save(JSON.stringify(revRecord), {
+    contentType: 'application/json',
+    preconditionOpts: { ifGenerationMatch: 0 }
+  });
+  return { revision_id, timestamp: nowIso, bytes };
+}
+
+async function updateDoc(args = {}, author = 'unknown') {
+  const pathCheck = validateRequiredPath(args.path, 'path');
+  if (!pathCheck.valid) {
+    return { isError: true, error: 'INVALID_PATH', statusCode: 400, path: args.path, message: pathCheck.error };
+  }
+  const cleanPath = args.path.trim();
+
+  if (args.status !== undefined && args.status !== null && args.status !== '') {
+    const candidateStatus = String(args.status).trim().toLowerCase();
+    if (!VALID_STATUSES.has(candidateStatus)) {
+      return {
+        isError: true,
+        error: 'INVALID_STATUS',
+        statusCode: 400,
+        path: cleanPath,
+        message: `Invalid status "${args.status}". Allowed: ${Array.from(VALID_STATUSES).join(', ')}`
+      };
+    }
+  }
+  if (args.visibility !== undefined && args.visibility !== null && args.visibility !== '') {
+    const candidateVis = String(args.visibility).trim().toLowerCase();
+    if (!VALID_VISIBILITIES.has(candidateVis)) {
+      return {
+        isError: true,
+        error: 'INVALID_VISIBILITY',
+        statusCode: 400,
+        path: cleanPath,
+        message: `Invalid visibility "${args.visibility}". Allowed: ${Array.from(VALID_VISIBILITIES).join(', ')}`
+      };
+    }
+  }
+
+  const existing = await readDirectDocObject(cleanPath);
+  if (!existing) {
+    return { isError: true, error: 'DOC_NOT_FOUND', statusCode: 404, path: cleanPath, message: `Document not found: ${cleanPath}` };
+  }
+  const existingEntry = makeEntry(existing.doc);
+  if (existingEntry.reserved) {
+    return { isError: true, error: 'DOC_RESERVED', statusCode: 403, path: cleanPath, message: 'Reserved documents cannot be edited.' };
+  }
+
+  if (typeof args.expected_updated === 'string' && args.expected_updated.trim()) {
+    if (existingEntry.updated && existingEntry.updated !== args.expected_updated.trim()) {
+      return {
+        isError: true,
+        error: 'CONFLICT',
+        statusCode: 409,
+        path: cleanPath,
+        expected_updated: args.expected_updated.trim(),
+        current_updated: existingEntry.updated,
+        message: 'Optimistic concurrency conflict: document was updated since last read.'
+      };
+    }
+  }
+
+  const snap = await saveRevisionSnapshot(cleanPath, existingEntry, author, args.revision_summary || 'Pre-update snapshot');
+
+  const nextContent = (args.content !== undefined) ? String(args.content) : existingEntry.content;
+  const nextTags = Array.isArray(args.tags) ? normalizeTags(args.tags) : existingEntry.tags;
+  const extraMeta = {
+    title: args.title !== undefined ? args.title : existingEntry.title,
+    summary: args.summary !== undefined ? args.summary : existingEntry.summary,
+    status: args.status !== undefined ? args.status : existingEntry.status,
+    superseded_by: args.superseded_by !== undefined ? args.superseded_by : (args.status === 'active' ? null : existingEntry.superseded_by),
+    pinned: typeof args.pinned === 'boolean' ? args.pinned : existingEntry.pinned,
+    visibility: args.visibility !== undefined ? args.visibility : existingEntry.visibility,
+    starter_order: args.starter_order !== undefined ? args.starter_order : existingEntry.starter_order,
+    moved_to: args.moved_to !== undefined ? args.moved_to : existingEntry.moved_to,
+    hidden: typeof args.hidden === 'boolean' ? args.hidden : existingEntry.hidden
+  };
+
+  const writeRes = await writeDoc(cleanPath, nextContent, nextTags, true, author, extraMeta);
+  if (writeRes.isError) return writeRes;
+  return {
+    ...writeRes,
+    revision_id: snap.revision_id
+  };
+}
+
+async function listRevisions(docPath) {
+  const pathCheck = validateRequiredPath(docPath, 'path');
+  if (!pathCheck.valid) {
+    return { isError: true, error: 'INVALID_PATH', statusCode: 400, path: docPath, message: pathCheck.error };
+  }
+  const cleanPath = docPath.trim();
+  const prefix = revisionDirForPath(cleanPath);
+  const [files] = await getBucket().getFiles({ prefix });
+  const matching = files.filter(f => f.name.startsWith(prefix) && f.name.endsWith('.json'));
+
+  const records = [];
+  for (const f of matching) {
+    try {
+      const [contents] = await f.download();
+      const parsed = JSON.parse(contents.toString());
+      if (parsed && parsed.revision_id) records.push(parsed);
+    } catch (e) {
+      // skip corrupt revision object
+    }
+  }
+  records.sort((a, b) => {
+    const ta = Date.parse(a.timestamp || '') || 0;
+    const tb = Date.parse(b.timestamp || '') || 0;
+    if (tb !== ta) return tb - ta;
+    return String(b.revision_id).localeCompare(String(a.revision_id));
+  });
+
+  return {
+    path: cleanPath,
+    count: records.length,
+    revisions: records.map(r => ({
+      revision_id: r.revision_id,
+      timestamp: r.timestamp,
+      bytes: r.bytes,
+      author: r.author || 'unknown',
+      summary: r.summary || '',
+      title: (r.metadata && r.metadata.title) || '',
+      status: (r.metadata && r.metadata.status) || 'active'
+    }))
+  };
+}
+
+async function readRevision(docPath, revisionId) {
+  const pathCheck = validateRequiredPath(docPath, 'path');
+  if (!pathCheck.valid) {
+    return { isError: true, error: 'INVALID_PATH', statusCode: 400, path: docPath, message: pathCheck.error };
+  }
+  if (typeof revisionId !== 'string' || !/^[A-Za-z0-9._-]+$/.test(revisionId) || revisionId.includes('..')) {
+    return { isError: true, error: 'INVALID_REVISION_ID', statusCode: 400, path: docPath, message: 'Invalid revision_id.' };
+  }
+  const cleanPath = docPath.trim();
+  const revPath = `${revisionDirForPath(cleanPath)}${revisionId}.json`;
+  const file = getBucket().file(revPath);
+  const [exists] = await file.exists();
+  if (!exists) {
+    return { isError: true, error: 'REVISION_NOT_FOUND', statusCode: 404, path: cleanPath, revision_id: revisionId, message: `Revision not found: ${revisionId}` };
+  }
+  const [contents] = await file.download();
+  return JSON.parse(contents.toString());
+}
+
+async function restoreRevision(docPath, revisionId, author = 'unknown') {
+  const rev = await readRevision(docPath, revisionId);
+  if (rev.isError) return rev;
+  const meta = rev.metadata || {};
+  const upd = await updateDoc({
+    path: docPath.trim(),
+    content: typeof rev.content === 'string' ? rev.content : '',
+    title: meta.title || '',
+    summary: meta.summary || '',
+    tags: Array.isArray(meta.tags) ? meta.tags : [],
+    status: meta.status || 'active',
+    superseded_by: meta.superseded_by === undefined ? null : meta.superseded_by,
+    pinned: Boolean(meta.pinned),
+    visibility: meta.visibility || 'private',
+    starter_order: meta.starter_order !== undefined ? meta.starter_order : 0,
+    revision_summary: `Pre-restore snapshot before restoring ${revisionId}`
+  }, author);
+  if (upd.isError) return upd;
+  return {
+    success: true,
+    path: docPath.trim(),
+    restored_revision_id: revisionId,
+    pre_restore_revision_id: upd.revision_id,
+    updated: upd.updated,
+    status: upd.status,
+    bytes: upd.bytes
+  };
+}
+
+async function renameDoc(oldPath, newPath, author = 'unknown') {
+  const oldCheck = validateRequiredPath(oldPath, 'old_path');
+  if (!oldCheck.valid) {
+    return { isError: true, error: 'INVALID_PATH', statusCode: 400, path: oldPath, message: oldCheck.error };
+  }
+  const newCheck = validateRequiredPath(newPath, 'new_path');
+  if (!newCheck.valid) {
+    return { isError: true, error: 'INVALID_PATH', statusCode: 400, path: newPath, message: newCheck.error };
+  }
+  const cleanOld = oldPath.trim();
+  const cleanNew = newPath.trim();
+  if (cleanOld === cleanNew) {
+    return { isError: true, error: 'SAME_PATH', statusCode: 400, path: cleanOld, message: 'old_path and new_path must differ.' };
+  }
+
+  const oldObj = await readDirectDocObject(cleanOld);
+  if (!oldObj) {
+    return { isError: true, error: 'DOC_NOT_FOUND', statusCode: 404, path: cleanOld, message: `Document not found: ${cleanOld}` };
+  }
+  const oldEntry = makeEntry(oldObj.doc);
+  if (oldEntry.reserved) {
+    return { isError: true, error: 'DOC_RESERVED', statusCode: 403, path: cleanOld, message: 'Reserved documents cannot be renamed.' };
+  }
+
+  const newObj = await readDirectDocObject(cleanNew);
+  if (newObj && !makeEntry(newObj.doc).reserved) {
+    return { isError: true, error: 'DOC_EXISTS', statusCode: 409, path: cleanNew, message: `Target path already exists: ${cleanNew}` };
+  }
+
+  const snap = await saveRevisionSnapshot(cleanOld, oldEntry, author, `Pre-rename snapshot -> ${cleanNew}`);
+
+  const createRes = await writeDoc(cleanNew, oldEntry.content, oldEntry.tags, false, author, {
+    title: oldEntry.title,
+    summary: oldEntry.summary,
+    pinned: oldEntry.pinned,
+    visibility: oldEntry.visibility,
+    starter_order: oldEntry.starter_order,
+    status: 'active',
+    superseded_by: null,
+    moved_to: null,
+    hidden: oldEntry.hidden
+  });
+  if (createRes.isError) return createRes;
+
+  const archiveRes = await writeDoc(cleanOld, oldEntry.content, oldEntry.tags, true, author, {
+    title: oldEntry.title,
+    summary: oldEntry.summary,
+    status: 'archived',
+    superseded_by: cleanNew,
+    moved_to: cleanNew,
+    pinned: false,
+    starter_order: 0,
+    visibility: oldEntry.visibility,
+    hidden: oldEntry.hidden
+  });
+  if (archiveRes.isError) return archiveRes;
+
+  return {
+    success: true,
+    old_path: cleanOld,
+    new_path: cleanNew,
+    moved_to: cleanNew,
+    old_status: 'archived',
+    new_status: 'active',
+    pre_rename_revision_id: snap.revision_id
+  };
+}
+
+async function readSingleDoc(targetPath, options = {}) {
+  const cleanTarget = targetPath.trim();
+  const candidatePaths = resolveReadCandidates(cleanTarget, options);
+  for (const p of candidatePaths) {
+    try {
+      const [contents] = await getBucket().file(p).download();
+      const parsed = JSON.parse(contents.toString());
+      if (parsed) return parsed;
+    } catch (e) {
+      // try next
+    }
+  }
+  return null;
 }
 
 async function readDoc(docPath, options = {}) {
@@ -818,26 +1449,48 @@ async function readDoc(docPath, options = {}) {
     }
   }
 
-  const cleanPath = docPath.trim();
-  const candidatePaths = resolveReadCandidates(cleanPath, options);
+  const originalPath = docPath.trim();
+  let currentPath = originalPath;
+  const visited = new Set([currentPath]);
+  let hops = 0;
 
-  for (const p of candidatePaths) {
-    try {
-      const [contents] = await getBucket().file(p).download();
-      const parsed = JSON.parse(contents.toString());
-      if (parsed) return parsed;
-    } catch (e) {
-      // try next
-    }
+  let doc = await readSingleDoc(currentPath, options);
+  if (!doc) {
+    throw new DocNotFoundError(originalPath);
   }
-  throw new DocNotFoundError(cleanPath);
+
+  let followedMove = false;
+  while (hops < MAX_MOVE_HOPS) {
+    const parsedMeta = extractFrontmatterMeta(doc.content || '');
+    const movedTarget = (typeof doc.moved_to === 'string' && doc.moved_to.trim())
+      ? doc.moved_to.trim()
+      : (parsedMeta.moved_to || null);
+    if (!movedTarget || visited.has(movedTarget)) break;
+    visited.add(movedTarget);
+    const nextDoc = await readSingleDoc(movedTarget, options);
+    if (!nextDoc) break;
+    doc = nextDoc;
+    currentPath = movedTarget;
+    hops += 1;
+    followedMove = true;
+  }
+
+  const resolvedByAlias = Boolean(doc.path && doc.path !== originalPath);
+  if (followedMove || resolvedByAlias) {
+    return {
+      ...doc,
+      resolved_from: originalPath,
+      resolved_hops: hops
+    };
+  }
+  return doc;
 }
 
 // Tokenized Case-Insensitive Search with Recency Weighting and Explicit Supersession Demotion
 async function searchDocs(query, limit) {
   const q = (query || '').trim();
   const docsMap = await getDocIndex();
-  const docs = Array.from(docsMap.values()).filter(d => !d.reserved);
+  const docs = Array.from(docsMap.values()).filter(d => !d.reserved && !d.hidden);
   const now = Date.now();
 
   const formatWildcard = (list) => {
@@ -848,10 +1501,15 @@ async function searchDocs(query, limit) {
         path: d.path,
         tags: d.tags,
         title: d.title,
+        summary: d.summary || '',
         preview: dContentPreview(docPreviewContent(d)),
         score: baseScore,
         status,
         superseded_by: d.superseded_by || null,
+        pinned: Boolean(d.pinned),
+        visibility: d.visibility || 'private',
+        starter_order: Number.isInteger(d.starter_order) ? d.starter_order : 0,
+        bytes: typeof d.bytes === 'number' ? d.bytes : Buffer.byteLength(d.content || '', 'utf8'),
         updated: d.updated || d.timestamp,
         _timestampMs: d.timestampMs || 0
       };
@@ -893,10 +1551,15 @@ async function searchDocs(query, limit) {
         path: doc.path,
         tags: doc.tags,
         title: doc.title,
+        summary: doc.summary || '',
         preview: dContentPreview(doc.content),
         score: Math.round(score * 100) / 100,
         status,
         superseded_by: doc.superseded_by || null,
+        pinned: Boolean(doc.pinned),
+        visibility: doc.visibility || 'private',
+        starter_order: Number.isInteger(doc.starter_order) ? doc.starter_order : 0,
+        bytes: typeof doc.bytes === 'number' ? doc.bytes : Buffer.byteLength(doc.content || '', 'utf8'),
         updated: doc.updated || doc.timestamp,
         _timestampMs: doc.timestampMs || 0
       });
@@ -923,14 +1586,26 @@ function dContentPreview(content) {
   return clean.slice(0, 150) + (clean.length > 150 ? '...' : '');
 }
 
-// Additive Paginated brain_list
+// Additive Paginated brain_list with metadata
 async function listDocs(args) {
   const docsMap = await getDocIndex();
-  let all = Array.from(docsMap.values()).filter(d => !d.reserved);
+  const includeHidden = Boolean(args && args.include_hidden === true);
+  let all = Array.from(docsMap.values()).filter(d => !d.reserved && (includeHidden || !d.hidden));
 
   if (args && args.prefix) {
-    const prefix = args.prefix.toLowerCase();
+    const prefix = String(args.prefix).toLowerCase();
     all = all.filter(d => d.pathLower.startsWith(prefix));
+  }
+
+  if (args && typeof args.status === 'string') {
+    const st = args.status.trim().toLowerCase();
+    if (st && st !== 'all') {
+      all = all.filter(d => (d.status || 'active') === st);
+    }
+  }
+
+  if (args && args.pinned === true) {
+    all = all.filter(d => Boolean(d.pinned));
   }
 
   const seqNum = p => {
@@ -938,7 +1613,24 @@ async function listDocs(args) {
     return m ? +m[1] : Number.MAX_SAFE_INTEGER;
   };
 
+  const sortMode = (args && typeof args.sort === 'string') ? args.sort.trim().toLowerCase() : 'path';
   all.sort((a, b) => {
+    if (sortMode === 'pinned') {
+      const pa = a.pinned ? 1 : 0;
+      const pb = b.pinned ? 1 : 0;
+      if (pa !== pb) return pb - pa;
+      if (pa === 1) {
+        const oa = a.starter_order > 0 ? a.starter_order : Number.MAX_SAFE_INTEGER;
+        const ob = b.starter_order > 0 ? b.starter_order : Number.MAX_SAFE_INTEGER;
+        if (oa !== ob) return oa - ob;
+      }
+      if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
+      return a.path.localeCompare(b.path);
+    }
+    if (sortMode === 'updated') {
+      if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
+      return a.path.localeCompare(b.path);
+    }
     const na = seqNum(a.path);
     const nb = seqNum(b.path);
     if (na !== nb) return na - nb;
@@ -946,6 +1638,7 @@ async function listDocs(args) {
   });
 
   const total_count = all.length;
+  const active_count = all.filter(d => (d.status || 'active') === 'active').length;
   const isLimitAll = Boolean(args && (args.limit === 'all' || args.limit === 0 || args.limit === -1));
 
   let offset = Math.max(0, (args && typeof args.offset === 'number') ? args.offset : 0);
@@ -977,7 +1670,23 @@ async function listDocs(args) {
     has_more = (offset + slice.length) < total_count;
   }
 
-  const mappedDocs = slice.map(d => ({ path: d.path, tags: d.tags }));
+  const mappedDocs = slice.map(d => ({
+    path: d.path,
+    tags: d.tags,
+    title: d.title || '',
+    summary: d.summary || '',
+    status: d.status || 'active',
+    updated: d.updated || d.timestamp || '',
+    superseded_by: d.superseded_by || null,
+    pinned: Boolean(d.pinned),
+    visibility: d.visibility || 'private',
+    starter_order: Number.isInteger(d.starter_order) ? d.starter_order : 0,
+    moved_to: d.moved_to || null,
+    hidden: Boolean(d.hidden),
+    reserved: Boolean(d.reserved),
+    bytes: typeof d.bytes === 'number' ? d.bytes : Buffer.byteLength(d.content || '', 'utf8'),
+    content_sha256: d.content_sha256 || null
+  }));
 
   if (args && args.flat) {
     return mappedDocs;
@@ -986,6 +1695,7 @@ async function listDocs(args) {
   return {
     docs: mappedDocs,
     total_count,
+    active_count,
     has_more,
     offset,
     limit: isLimitAll ? 'all' : limit,
@@ -1011,6 +1721,7 @@ async function brain_verify() {
 
   for (const k of allKeys) {
     const entry = docCache.get(k);
+    if (entry && entry.hidden) continue;
     if (entry && entry.reserved) {
       reserved.push(k);
     }
@@ -1106,12 +1817,16 @@ app.get('/health', async (req, res) => {
 app.get('/docs', authMiddleware, async (req, res) => {
   try {
     const prefix = req.query.prefix || undefined;
+    const status = req.query.status || undefined;
+    const sort = req.query.sort || undefined;
+    const include_hidden = req.query.include_hidden === 'true' || req.query.include_hidden === '1';
+    const pinned = req.query.pinned === 'true' || req.query.pinned === '1' ? true : undefined;
     const limit = req.query.limit === 'all' ? 'all' : (req.query.limit ? parseInt(req.query.limit, 10) : 50);
     const offset = req.query.offset ? parseInt(req.query.offset, 10) : 0;
     const page = req.query.page ? parseInt(req.query.page, 10) : undefined;
     const flat = req.query.format === 'flat' || req.query.flat === 'true';
 
-    const result = await listDocs({ prefix, limit, offset, page, flat });
+    const result = await listDocs({ prefix, status, sort, include_hidden, pinned, limit, offset, page, flat });
     res.json(result);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1121,12 +1836,16 @@ app.get('/docs', authMiddleware, async (req, res) => {
 app.get('/brain/list', authMiddleware, async (req, res) => {
   try {
     const prefix = req.query.prefix || undefined;
+    const status = req.query.status || undefined;
+    const sort = req.query.sort || undefined;
+    const include_hidden = req.query.include_hidden === 'true' || req.query.include_hidden === '1';
+    const pinned = req.query.pinned === 'true' || req.query.pinned === '1' ? true : undefined;
     const limit = req.query.limit === 'all' ? 'all' : (req.query.limit ? parseInt(req.query.limit, 10) : 50);
     const offset = req.query.offset ? parseInt(req.query.offset, 10) : 0;
     const page = req.query.page ? parseInt(req.query.page, 10) : undefined;
     const flat = req.query.format === 'flat' || req.query.flat === 'true';
 
-    const result = await listDocs({ prefix, limit, offset, page, flat });
+    const result = await listDocs({ prefix, status, sort, include_hidden, pinned, limit, offset, page, flat });
     res.json(result);
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1196,25 +1915,90 @@ app.post('/mcp', authMiddleware, async (req, res) => {
         },
         {
           name: 'brain_write',
-          description: 'Write a document to the brain with optional tags, namespace, supersession metadata, and collision protection',
+          description: 'Write a document to the brain with optional tags, namespace, metadata, and collision protection',
           inputSchema: {
             type: 'object',
             properties: {
               content: { type: 'string' },
               tags: { type: 'array', items: { type: 'string' } },
               path: { type: 'string' },
+              title: { type: 'string' },
+              summary: { type: 'string' },
               owner: { type: 'string' },
               namespace: { type: 'string' },
               status: { type: 'string', enum: ['active', 'superseded', 'archived', 'deprecated'], description: 'Optional document lifecycle status' },
               superseded_by: { type: 'string', description: 'Optional replacement document path when superseded' },
+              pinned: { type: 'boolean', description: 'Pin document to Start Here front stage' },
+              visibility: { type: 'string', enum: ['private', 'shareable', 'public'], description: 'Document visibility metadata' },
+              starter_order: { type: 'number', description: 'Optional front-stage ordering integer' },
+              moved_to: { type: 'string', description: 'Optional rename alias target path' },
+              hidden: { type: 'boolean', description: 'Hide document from default list and search' },
               overwrite: { type: 'boolean', description: 'Explicitly allow overwriting an existing document' }
             },
             required: ['content']
           }
         },
         {
+          name: 'brain_update',
+          description: 'Update an existing document after saving a hidden pre-write revision snapshot',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Existing document path' },
+              content: { type: 'string' },
+              title: { type: 'string' },
+              summary: { type: 'string' },
+              tags: { type: 'array', items: { type: 'string' } },
+              status: { type: 'string', enum: ['active', 'superseded', 'archived', 'deprecated'] },
+              superseded_by: { type: ['string', 'null'] },
+              pinned: { type: 'boolean' },
+              visibility: { type: 'string', enum: ['private', 'shareable', 'public'] },
+              starter_order: { type: 'number' },
+              expected_updated: { type: 'string', description: 'Optional optimistic concurrency timestamp' },
+              revision_summary: { type: 'string' }
+            },
+            required: ['path']
+          }
+        },
+        {
+          name: 'brain_revisions',
+          description: 'List hidden revision snapshots for a document (newest first), or read one revision by revision_id',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Document path' },
+              revision_id: { type: 'string', description: 'Optional revision id to read full content and metadata' }
+            },
+            required: ['path']
+          }
+        },
+        {
+          name: 'brain_restore_revision',
+          description: 'Restore a previous revision snapshot after saving the current state as a new revision',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              path: { type: 'string', description: 'Document path' },
+              revision_id: { type: 'string', description: 'Revision id to restore' }
+            },
+            required: ['path', 'revision_id']
+          }
+        },
+        {
+          name: 'brain_rename',
+          description: 'Rename a document safely by writing the new path, archiving the old path, and creating a moved_to read alias',
+          inputSchema: {
+            type: 'object',
+            properties: {
+              old_path: { type: 'string', description: 'Existing document path' },
+              new_path: { type: 'string', description: 'New target path (must not already exist)' }
+            },
+            required: ['old_path', 'new_path']
+          }
+        },
+        {
           name: 'brain_list',
-          description: 'List brain documents with pagination support',
+          description: 'List brain documents with metadata and pagination support',
           inputSchema: {
             type: 'object',
             properties: {
@@ -1222,6 +2006,10 @@ app.post('/mcp', authMiddleware, async (req, res) => {
               offset: { type: 'number', description: 'Pagination offset (default 0)' },
               page: { type: 'number', description: '1-based page number (alternative to offset)' },
               prefix: { type: 'string', description: 'Optional prefix filter' },
+              status: { type: 'string', enum: ['active', 'superseded', 'archived', 'deprecated', 'all'], description: 'Filter by status' },
+              pinned: { type: 'boolean', description: 'Filter to pinned documents only' },
+              include_hidden: { type: 'boolean', description: 'Include hidden documents (default false)' },
+              sort: { type: 'string', enum: ['pinned', 'updated', 'path'], description: 'Sort order' },
               flat: { type: 'boolean', description: 'If true, returns flat array of documents' }
             }
           }
@@ -1305,10 +2093,17 @@ app.post('/mcp', authMiddleware, async (req, res) => {
         const overwrite = Boolean(args && args.overwrite);
         const path = (args && args.path) ? args.path : await brain_allocate();
         const extraMeta = {
+          title: args ? args.title : undefined,
+          summary: args ? args.summary : undefined,
           status: args ? args.status : undefined,
-          superseded_by: args ? args.superseded_by : undefined
+          superseded_by: args ? args.superseded_by : undefined,
+          pinned: args && typeof args.pinned === 'boolean' ? args.pinned : undefined,
+          visibility: args ? args.visibility : undefined,
+          starter_order: args ? args.starter_order : undefined,
+          moved_to: args ? args.moved_to : undefined,
+          hidden: args && typeof args.hidden === 'boolean' ? args.hidden : undefined
         };
-        const writeRes = await writeDoc(path, args.content, (args && args.tags) || [], overwrite, author, extraMeta);
+        const writeRes = await writeDoc(path, args.content, args && args.tags !== undefined ? args.tags : undefined, overwrite, author, extraMeta);
 
         if (writeRes.isError) {
           return res.json({
@@ -1332,12 +2127,101 @@ app.post('/mcp', authMiddleware, async (req, res) => {
           });
         }
         if (writeRes.identical) {
-          return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: writeRes.message }] } });
+          return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: writeRes.message }], meta: writeRes } });
         }
         if (writeRes.overwritten) {
-          return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Saved ${path} (overwritten, previous ${writeRes.previous_bytes} bytes, last_modified ${writeRes.previous_last_modified})` }] } });
+          return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Saved ${path} (overwritten, previous ${writeRes.previous_bytes} bytes, last_modified ${writeRes.previous_last_modified})` }], meta: writeRes } });
         }
-        return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'Saved ' + path }] } });
+        return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'Saved ' + path }], meta: writeRes } });
+      }
+
+      if (name === 'brain_update') {
+        const author = req.headers['x-brain-author'] || req.headers['x-brain-owner'] || (args && args.author) || 'unknown';
+        const updRes = await updateDoc(args || {}, author);
+        if (updRes.isError) {
+          return res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(updRes) }],
+              isError: true
+            }
+          });
+        }
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(updRes) }]
+          }
+        });
+      }
+
+      if (name === 'brain_revisions') {
+        const revRes = (args && args.revision_id)
+          ? await readRevision(args.path, args.revision_id)
+          : await listRevisions(args && args.path);
+        if (revRes.isError) {
+          return res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(revRes) }],
+              isError: true
+            }
+          });
+        }
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(revRes) }]
+          }
+        });
+      }
+
+      if (name === 'brain_restore_revision') {
+        const author = req.headers['x-brain-author'] || req.headers['x-brain-owner'] || 'unknown';
+        const restoreRes = await restoreRevision(args && args.path, args && args.revision_id, author);
+        if (restoreRes.isError) {
+          return res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(restoreRes) }],
+              isError: true
+            }
+          });
+        }
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(restoreRes) }]
+          }
+        });
+      }
+
+      if (name === 'brain_rename') {
+        const author = req.headers['x-brain-author'] || req.headers['x-brain-owner'] || 'unknown';
+        const renRes = await renameDoc(args && args.old_path, args && args.new_path, author);
+        if (renRes.isError) {
+          return res.json({
+            jsonrpc: '2.0',
+            id,
+            result: {
+              content: [{ type: 'text', text: JSON.stringify(renRes) }],
+              isError: true
+            }
+          });
+        }
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: JSON.stringify(renRes) }]
+          }
+        });
       }
 
       if (name === 'brain_search') {
@@ -1347,7 +2231,33 @@ app.post('/mcp', authMiddleware, async (req, res) => {
 
       if (name === 'brain_read') {
         const doc = await readDoc(args.path);
-        return res.json({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: doc.content }] } });
+        const entry = makeEntry(doc);
+        const resolvedFrom = doc.resolved_from || null;
+        return res.json({
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [{ type: 'text', text: doc.content }],
+            resolved_from: resolvedFrom,
+            meta: {
+              path: entry.path,
+              title: entry.title,
+              summary: entry.summary,
+              tags: entry.tags,
+              status: entry.status,
+              updated: entry.updated,
+              superseded_by: entry.superseded_by,
+              pinned: entry.pinned,
+              visibility: entry.visibility,
+              starter_order: entry.starter_order,
+              moved_to: entry.moved_to,
+              reserved: entry.reserved,
+              bytes: entry.bytes,
+              content_sha256: entry.content_sha256,
+              resolved_from: resolvedFrom
+            }
+          }
+        });
       }
 
       if (name === 'brain_list') {
@@ -1470,18 +2380,29 @@ module.exports = {
   DEFAULT_READ_ALIASES,
   VALID_STATUSES,
   DEMOTED_STATUSES,
+  VALID_VISIBILITIES,
+  REVISIONS_ROOT_PREFIX,
+  MAX_MOVE_HOPS,
   SUPERSESSION_DEMOTION_MULTIPLIER,
   DocNotFoundError,
   SequenceAllocationError,
   normalizePrefix,
   validateWritePath,
+  validateRequiredPath,
   getReadAliasPaths,
   resolveReadCandidates,
   normalizeStatus,
+  normalizeVisibility,
+  normalizeStarterOrder,
   extractFrontmatterMeta,
   makeEntry,
   brain_allocate,
   writeDoc,
+  updateDoc,
+  listRevisions,
+  readRevision,
+  restoreRevision,
+  renameDoc,
   readDoc,
   searchDocs,
   listDocs,

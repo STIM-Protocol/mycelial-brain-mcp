@@ -1,10 +1,11 @@
 {
   "name": "mycelial-brain-mcp",
-  "version": "3.6.0",
+  "version": "3.7.0",
   "description": "Mycelial Brain MCP server: persistent, decentralized context memory for AI agents. Part of the STIM Protocol ecosystem.",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "test": "node --test tests/*.mjs",
     "deploy": "gcloud run deploy mycelial-brain-mcp --source . --region us-central1 --project arboracle"
   },
   "keywords": [

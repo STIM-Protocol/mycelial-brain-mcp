@@ -75,22 +75,30 @@ Prefer a managed endpoint? [myceliate.cv](https://myceliate.cv) provides:
 
 Sign up at [myceliate.cv/onboarding](https://myceliate.cv/onboarding).
 
-## Available Tools
+## Available Tools (v3.7.0)
 
 | Tool | Input | Output |
 |------|-------|--------|
-| `brain_search` | `query` (string), `limit` (number) | Scored results with path, tags, preview |
-| `brain_read` | `path` (string, e.g. "doc-42") | Full document content |
-| `brain_write` | `content` (string), `tags` (array), `path` (optional) | Confirmation with saved path |
-| `brain_list` | none | All documents with their tags |
+| `brain_ping` | `check_storage` (boolean, optional) | Server liveness, cache size, GCS latency |
+| `brain_search` | `query` (string), `limit` (number) | Scored results with path, tags, status, preview, metadata (excludes hidden and reserved) |
+| `brain_read` | `path` (string, e.g. `doc-42`, `canon/start-here`) | Document text in `content[0].text` plus `meta` and `resolved_from` (follows `moved_to` up to 5 hops and `bodhi/` read alias) |
+| `brain_write` | `content` (string), `tags` (array), `path` (optional), `title`, `summary`, `status`, `superseded_by`, `pinned`, `visibility`, `starter_order`, `moved_to`, `hidden`, `overwrite` | Confirmation with saved path and metadata |
+| `brain_update` | `path` (string), optional `content`, `title`, `summary`, `tags`, `status`, `superseded_by`, `pinned`, `visibility`, `starter_order`, `expected_updated`, `revision_summary` | Saves hidden pre-write revision snapshot under `_revisions/`, then overwrites with optimistic concurrency |
+| `brain_revisions` | `path` (string), optional `revision_id` | Lists revision metadata newest first, or returns one full revision snapshot |
+| `brain_restore_revision` | `path` (string), `revision_id` (string) | Saves current state as a new revision, then restores the target revision without deleting history |
+| `brain_rename` | `old_path` (string), `new_path` (string) | Refuses target collisions, writes active `new_path`, archives `old_path` with `superseded_by` and `moved_to` |
+| `brain_list` | `limit` (max 500 or `'all'`), `offset`, `page`, `prefix`, `status`, `pinned`, `include_hidden`, `sort` (`pinned`, `updated`, `path`), `flat` | Paginated metadata list with `total_count`, `active_count`, `has_more` (no full content) |
+| `brain_verify` | none | Sequential counter health, max doc id, orphans, reserved slots, drift flag |
 | `stim_write` | `content`, `namespace`, `author` | Confirmation with saved path |
+| `log_outcome` | `action_doc`, `action_summary`, `outcome`, `outcome_type`, `date`, optional metadata | Appends outcome entry to action doc |
+| `brain_vault_write` | `vault`, `path`, `content`, `tags` (requires `X-Guardian-Source`) | Writes guardian-synced vault doc |
 
 ## Environment Variables
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `GCS_BUCKET_NAME` | Yes | `mycelial-brain-storage` | Google Cloud Storage bucket for documents |
-| `MCP_AUTH_TOKEN` | No | (empty = open mode) | Bearer token for authentication |
+| `MCP_AUTH_TOKEN` | Yes | (unset fails closed with HTTP 503) | Bearer token required for authentication |
 | `PORT` | No | `8080` | Server port |
 
 ## Troubleshooting
